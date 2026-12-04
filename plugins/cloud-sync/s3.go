@@ -68,8 +68,37 @@ func newS3Client(endpoint, region, bucket, accessKey, secretKey, prefix string, 
 
 func (c *s3Client) Name() string { return "S3" }
 
+func normalizeS3Host(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	hostname := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" || (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
+		if strings.Contains(hostname, ":") {
+			return "[" + hostname + "]"
+		}
+		return hostname
+	}
+	return net.JoinHostPort(hostname, port)
+}
+
+func (c *s3Client) TargetID(prefix string) string {
+	return fmt.Sprintf("s3|%s://%s%s|%s|%s",
+		strings.ToLower(c.endpoint.Scheme),
+		normalizeS3Host(c.endpoint),
+		strings.TrimRight(c.endpoint.Path, "/"),
+		c.bucket,
+		joinSlash(c.prefix, prefix),
+	)
+}
+
 func (c *s3Client) Test() error {
-	_, err := c.listOnce(c.prefix, "", 1)
+	testPrefix := c.prefix
+	if testPrefix != "" {
+		testPrefix += "/"
+	}
+	_, err := c.listOnce(testPrefix, "", 1)
 	return err
 }
 
@@ -86,10 +115,11 @@ func (c *s3Client) List(prefix string) ([]RemoteObject, error) {
 			return nil, err
 		}
 		for _, obj := range res.Contents {
-			if strings.HasSuffix(obj.Key, "/") {
+			key := strings.TrimPrefix(obj.Key, "/")
+			if key == "" || strings.HasSuffix(key, "/") {
 				continue
 			}
-			rel := strings.TrimPrefix(obj.Key, fullPrefix)
+			rel := strings.TrimPrefix(key, fullPrefix)
 			rel = strings.TrimPrefix(rel, "/")
 			if rel == "" {
 				continue
@@ -141,8 +171,8 @@ func (c *s3Client) listOnce(fullPrefix, continuationToken string, maxKeys int) (
 	if err != nil {
 		return s3ListBucketResult{}, err
 	}
-	if resp.Status >= 400 {
-		return s3ListBucketResult{}, parseS3Error(resp.Status, resp.Body)
+	if resp.Status >= 300 {
+		return s3ListBucketResult{}, parseS3Error(resp.Status, resp.Body, resp.Headers)
 	}
 	var parsed s3ListBucketResult
 	if err := xml.Unmarshal(resp.Body, &parsed); err != nil {
@@ -157,8 +187,8 @@ func (c *s3Client) Get(prefix, rel string) ([]byte, RemoteObject, error) {
 	if err != nil {
 		return nil, RemoteObject{}, err
 	}
-	if resp.Status >= 400 {
-		return nil, RemoteObject{}, parseS3Error(resp.Status, resp.Body)
+	if resp.Status >= 300 {
+		return nil, RemoteObject{}, parseS3Error(resp.Status, resp.Body, resp.Headers)
 	}
 	var modUnix int64
 	if lm := headerIgnoreCase(resp.Headers, "Last-Modified"); lm != "" {
@@ -183,20 +213,36 @@ func (c *s3Client) Put(prefix, rel string, data []byte) (RemoteObject, error) {
 	if err != nil {
 		return RemoteObject{}, err
 	}
-	if resp.Status >= 400 {
-		return RemoteObject{}, parseS3Error(resp.Status, resp.Body)
+	if resp.Status >= 300 {
+		return RemoteObject{}, parseS3Error(resp.Status, resp.Body, resp.Headers)
 	}
 	etag := cleanETag(headerIgnoreCase(resp.Headers, "ETag"))
-	if etag == "" {
-		if headResp, herr := c.do(http.MethodHead, key, nil, nil, nil); herr == nil && headResp.Status < 400 {
-			etag = cleanETag(headerIgnoreCase(headResp.Headers, "ETag"))
+	var modUnix int64
+	if lm := headerIgnoreCase(resp.Headers, "Last-Modified"); lm != "" {
+		if t, err := http.ParseTime(lm); err == nil {
+			modUnix = t.Unix()
 		}
+	}
+	if etag == "" {
+		if headResp, herr := c.do(http.MethodHead, key, nil, nil, nil); herr == nil && headResp.Status < 300 {
+			etag = cleanETag(headerIgnoreCase(headResp.Headers, "ETag"))
+			if modUnix == 0 {
+				if lm := headerIgnoreCase(headResp.Headers, "Last-Modified"); lm != "" {
+					if t, err := http.ParseTime(lm); err == nil {
+						modUnix = t.Unix()
+					}
+				}
+			}
+		}
+	}
+	if modUnix == 0 {
+		modUnix = c.now().Unix()
 	}
 	return RemoteObject{
 		Path:        rel,
 		Size:        int64(len(data)),
 		ETag:        etag,
-		ModTimeUnix: c.now().Unix(),
+		ModTimeUnix: modUnix,
 	}, nil
 }
 
@@ -209,20 +255,23 @@ func (c *s3Client) Delete(prefix, rel string) error {
 	if resp.Status == http.StatusNotFound {
 		return nil
 	}
-	if resp.Status >= 400 {
-		return parseS3Error(resp.Status, resp.Body)
+	if resp.Status >= 300 {
+		return parseS3Error(resp.Status, resp.Body, resp.Headers)
 	}
 	return nil
 }
 
 func (c *s3Client) do(method, objectKey string, query map[string]string, extraHeaders map[string]string, body []byte) (httpResponse, error) {
 	basePath := strings.TrimRight(c.endpoint.Path, "/")
-	host := c.endpoint.Host
+	if basePath != "" {
+		basePath = awsURIEncode(basePath, false)
+	}
+	host := normalizeS3Host(c.endpoint)
 	var rawPath string
 	if c.pathStyle {
 		rawPath = basePath + "/" + awsURIEncode(c.bucket, true)
 	} else {
-		host = c.bucket + "." + c.endpoint.Host
+		host = c.bucket + "." + host
 		rawPath = basePath
 	}
 	if objectKey != "" {
@@ -233,7 +282,7 @@ func (c *s3Client) do(method, objectKey string, query map[string]string, extraHe
 	}
 
 	canonicalQuery := buildCanonicalQuery(query)
-	wireURL := c.endpoint.Scheme + "://" + host + rawPath
+	wireURL := strings.ToLower(c.endpoint.Scheme) + "://" + host + rawPath
 	if canonicalQuery != "" {
 		wireURL += "?" + canonicalQuery
 	}
@@ -281,7 +330,7 @@ func (c *s3Client) do(method, objectKey string, query map[string]string, extraHe
 		c.accessKey, scope, signedHeaders, signature,
 	)
 
-	return sdkDoHTTP(method, wireURL, headers, body, c.allowInsecure)
+	return sdkDoHTTPEx(method, wireURL, headers, body, c.allowInsecure, true)
 }
 
 func buildCanonicalQuery(q map[string]string) string {
@@ -365,17 +414,32 @@ func headerIgnoreCase(h map[string]string, key string) string {
 }
 
 type s3ErrorXML struct {
-	Code    string `xml:"Code"`
-	Message string `xml:"Message"`
+	Code     string `xml:"Code"`
+	Message  string `xml:"Message"`
+	Endpoint string `xml:"Endpoint"`
+	Bucket   string `xml:"Bucket"`
 }
 
-func parseS3Error(status int, body []byte) error {
+func parseS3Error(status int, body []byte, headers map[string]string) error {
 	var e s3ErrorXML
-	if len(body) > 0 && xml.Unmarshal(body, &e) == nil && (e.Code != "" || e.Message != "") {
-		if e.Message != "" {
-			return fmt.Errorf("S3 错误 %d (%s): %s", status, e.Code, e.Message)
+	loc := strings.TrimSpace(headerIgnoreCase(headers, "Location"))
+	if len(body) > 0 && xml.Unmarshal(body, &e) == nil && (e.Code != "" || e.Message != "" || e.Endpoint != "") {
+		hint := ""
+		if e.Endpoint != "" {
+			hint = fmt.Sprintf("（建议 Endpoint: %s）", e.Endpoint)
+		} else if loc != "" && status >= 300 && status < 400 {
+			hint = fmt.Sprintf("（重定向至: %s）", loc)
 		}
-		return fmt.Errorf("S3 错误 %d (%s)", status, e.Code)
+		if e.Message != "" {
+			return fmt.Errorf("S3 错误 %d (%s): %s%s", status, e.Code, e.Message, hint)
+		}
+		return fmt.Errorf("S3 错误 %d (%s)%s", status, e.Code, hint)
+	}
+	if status >= 300 && status < 400 {
+		if loc != "" {
+			return fmt.Errorf("S3 重定向 %d，请检查 Region、Endpoint 或 Path-Style 设置（Location: %s）", status, loc)
+		}
+		return fmt.Errorf("S3 重定向 %d，请检查 Region、Endpoint 或 Path-Style 设置", status)
 	}
 	return fmt.Errorf("S3 HTTP %d", status)
 }

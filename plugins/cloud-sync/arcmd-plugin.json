@@ -68,7 +68,7 @@
             "values": {
               "s3Endpoint": "https://<accountid>.r2.cloudflarestorage.com",
               "s3Region": "auto",
-              "s3PathStyle": false
+              "s3PathStyle": true
             }
           },
           {

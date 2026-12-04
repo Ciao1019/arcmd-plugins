@@ -31,6 +31,7 @@ type hostRequest struct {
 	URL               string            `json:"url,omitempty"`
 	Headers           map[string]string `json:"headers,omitempty"`
 	AllowInsecureHTTP bool              `json:"allowInsecureHttp,omitempty"`
+	NoRedirect        bool              `json:"noRedirect,omitempty"`
 }
 
 type hostReply struct {
@@ -48,8 +49,9 @@ type hostReply struct {
 }
 
 type spaceInfo struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	AttachmentsDir string `json:"attachmentsDir,omitempty"`
 }
 
 type spaceFileEntry struct {
@@ -206,12 +208,17 @@ type httpResponse struct {
 }
 
 func sdkDoHTTP(method, rawURL string, headers map[string]string, body []byte, allowInsecure bool) (httpResponse, error) {
+	return sdkDoHTTPEx(method, rawURL, headers, body, allowInsecure, false)
+}
+
+func sdkDoHTTPEx(method, rawURL string, headers map[string]string, body []byte, allowInsecure, noRedirect bool) (httpResponse, error) {
 	rep, respBody, err := callHost(hostRequest{
 		Op:                "http.request",
 		Method:            method,
 		URL:               rawURL,
 		Headers:           headers,
 		AllowInsecureHTTP: allowInsecure,
+		NoRedirect:        noRedirect,
 	}, body)
 	if err != nil {
 		return httpResponse{}, fmt.Errorf("%s %s: %w", method, rawURL, err)

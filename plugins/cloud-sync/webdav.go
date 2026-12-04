@@ -52,6 +52,15 @@ func newWebDAVClient(rawURL, username, password, root string, allowInsecure bool
 
 func (c *webdavClient) Name() string { return "WebDAV" }
 
+func (c *webdavClient) TargetID(prefix string) string {
+	return fmt.Sprintf("webdav|%s://%s%s|%s",
+		strings.ToLower(c.baseURL.Scheme),
+		strings.ToLower(c.baseURL.Host),
+		strings.TrimRight(c.baseURL.Path, "/"),
+		joinSlash(c.root, prefix),
+	)
+}
+
 func (c *webdavClient) headers(extra map[string]string) map[string]string {
 	out := make(map[string]string, len(extra)+1)
 	if c.authHeader != "" {

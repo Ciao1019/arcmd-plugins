@@ -16,6 +16,7 @@ type RemoteObject struct {
 // RemoteBackend abstracts S3 and WebDAV operations under a Space prefix.
 type RemoteBackend interface {
 	Name() string
+	TargetID(prefix string) string
 	Test() error
 	List(prefix string) ([]RemoteObject, error)
 	Get(prefix, rel string) ([]byte, RemoteObject, error)
@@ -52,6 +53,14 @@ func mimeForPath(rel string) string {
 		return "image/webp"
 	case ".bmp":
 		return "image/bmp"
+	case ".pdf":
+		return "application/pdf"
+	case ".html", ".htm":
+		return "text/html; charset=utf-8"
+	case ".epub":
+		return "application/epub+zip"
+	case ".mdz":
+		return "application/zip"
 	case ".txt":
 		return "text/plain; charset=utf-8"
 	default:

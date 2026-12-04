@@ -112,6 +112,9 @@ func formatSyncSummary(rec syncRecord) string {
 	if rec.Skipped > 0 {
 		parts = append(parts, fmt.Sprintf("跳过未保存 %d", rec.Skipped))
 	}
+	if rec.Oversized > 0 {
+		parts = append(parts, fmt.Sprintf("跳过超大文件 %d", rec.Oversized))
+	}
 	if len(parts) == 0 {
 		return "云端同步完成：已是最新"
 	}
