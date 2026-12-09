@@ -371,6 +371,20 @@ func (b *memBackend) Get(prefix, rel string) ([]byte, RemoteObject, error) {
 func (b *memBackend) Put(prefix, rel string, data []byte) (RemoteObject, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.putLocked(prefix, rel, data)
+}
+
+func (b *memBackend) PutSpacesIndex(data []byte, etag string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if current, ok := b.objects[remoteSpacesIndexPath]; ok != (etag != "") || current.etag != etag {
+		return errIndexChanged
+	}
+	_, err := b.putLocked("", remoteSpacesIndexPath, data)
+	return err
+}
+
+func (b *memBackend) putLocked(prefix, rel string, data []byte) (RemoteObject, error) {
 	b.putAttempts[rel]++
 	if b.failPutRel == rel && b.failPutErr != nil {
 		return RemoteObject{}, b.failPutErr
@@ -402,17 +416,18 @@ func (b *memBackend) Delete(prefix, rel string) error {
 func TestSyncAllDocumentAndAttachmentTypesSurviveSecondSync(t *testing.T) {
 	env := newMockHostEnv()
 	env.attach(t)
-	sp := spaceInfo{ID: "sp1", Name: "Work", AttachmentsDir: "my-files"}
+	sp := spaceInfo{ID: "sp1", Name: "Work", AttachmentsDir: "my-files", AssetsDirName: "media"}
 	env.spaces = []spaceInfo{sp}
 
 	files := map[string][]byte{
-		"Report.pdf":           []byte("%PDF-1.4"),
-		"Book.epub":            []byte("EPUB"),
-		"Page.html":            []byte("<html>hi</html>"),
-		"Archive.mdz":          []byte("PKmdz"),
-		"Sheet.db.md":          []byte("---\nview: table\n---\n"),
-		"Plan.assets/data.csv": []byte("a,b\n1,2\n"),
-		"my-files/spec.zip":    []byte("PKzip"),
+		"Report.pdf":             []byte("%PDF-1.4"),
+		"Book.epub":              []byte("EPUB"),
+		"Page.html":              []byte("<html>hi</html>"),
+		"Archive.mdz":            []byte("PKmdz"),
+		"Sheet.db.md":            []byte("---\nview: table\n---\n"),
+		"Plan.assets/data.csv":   []byte("a,b\n1,2\n"),
+		"my-files/spec.zip":      []byte("PKzip"),
+		"notes/media/audio.flac": []byte("fLaC"),
 	}
 	for rel, data := range files {
 		env.setFile(sp.ID, rel, data, 1000, false)
@@ -442,7 +457,7 @@ func TestSyncAllDocumentAndAttachmentTypesSurviveSecondSync(t *testing.T) {
 		}
 	}
 
-	// Second device syncs into an empty local space -> must download all 7 files.
+	// A second device with an empty local space must download every file.
 	env2 := newMockHostEnv()
 	env2.attach(t)
 	env2.spaces = []spaceInfo{sp}
@@ -457,6 +472,39 @@ func TestSyncAllDocumentAndAttachmentTypesSurviveSecondSync(t *testing.T) {
 		got, ok := env2.getFile(sp.ID, rel)
 		if !ok || string(got) != string(want) {
 			t.Fatalf("second device missing/mismatched %q: ok=%v", rel, ok)
+		}
+	}
+}
+
+func TestDiscoveredRemoteFolderBindingsPreserveTheirKeys(t *testing.T) {
+	backend := newMemBackend("mem://folders")
+	folders := []string{"Work:2026", "Work-2026", " Archive. "}
+	for _, folder := range folders {
+		if _, err := backend.Put(folder, "Which.md", []byte(folder)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := listRemoteSpaces(backend)
+	if err != nil || len(entries) != len(folders) {
+		t.Fatalf("discovery = %+v, %v", entries, err)
+	}
+	env := newMockHostEnv()
+	env.attach(t)
+	for _, entry := range entries {
+		sp := spaceInfo{ID: "id-" + entry.Folder, Name: "Local"}
+		// Exercise both the previous string setting and the persisted object format.
+		for _, saved := range []any{entry.Folder, map[string]any{"remoteFolder": entry.Folder}} {
+			cfg := map[string]any{"spaceBindings": map[string]any{sp.ID: saved}}
+			folder := spacePrefixesWithBindings([]spaceInfo{sp}, spaceBindingsCfg(cfg))[sp.ID]
+			if folder != entry.Folder {
+				t.Fatalf("folder for %q = %q", entry.Folder, folder)
+			}
+			if _, err := syncOneSpace(backend, sp, folder); err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := env.getFile(sp.ID, "Which.md"); !ok || string(got) != entry.Folder {
+				t.Fatalf("syncing %q returned %q", entry.Folder, got)
+			}
 		}
 	}
 }
@@ -487,7 +535,10 @@ func TestSyncTargetChangeResetsBaselineWithoutDeletingLocalFiles(t *testing.T) {
 	if st2.Uploaded != 1 || !env.hasFile(sp.ID, "Notes.md") {
 		t.Fatalf("expected Notes.md to upload cleanly to new target, stats=%+v", st2)
 	}
-	bl := loadBaseline(sp.ID)
+	bl, err := readBaseline(sp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if bl.Target != b2.TargetID("WorkRenamed") {
 		t.Fatalf("baseline target = %q, want %q", bl.Target, b2.TargetID("WorkRenamed"))
 	}
@@ -553,7 +604,10 @@ func TestSyncOversizedSkippedAndCheckpointsSaved(t *testing.T) {
 	if err := checkpointBaseline(sp.ID, "t1", next, base, []string{"b.md"}); err != nil {
 		t.Fatal(err)
 	}
-	loaded := loadBaseline(sp.ID)
+	loaded, err := readBaseline(sp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if loaded.Files["a.md"].LocalSHA256 != "sha-a2" || loaded.Files["b.md"].LocalSHA256 != "sha-b" {
 		t.Fatalf("checkpointBaseline lost entries: %+v", loaded.Files)
 	}
@@ -607,8 +661,8 @@ func TestSyncAutoMergePutFailureRetriesCleanlyWithoutFakeConflict(t *testing.T) 
 	if err1 == nil {
 		t.Fatal("expected error when auto-merged Put fails")
 	}
-	if st1.Conflicts != 0 || len(loadConflictItems()) != 0 {
-		t.Fatalf("Put failure should NOT create fake conflict: stats=%+v conflicts=%+v", st1, loadConflictItems())
+	if items, err := readConflictItems(); err != nil || st1.Conflicts != 0 || len(items) != 0 {
+		t.Fatalf("unexpected conflicts after Put failure: stats=%+v conflicts=%+v err=%v", st1, items, err)
 	}
 	gotLocal, _ := env.getFile(sp.ID, "Note.md")
 	wantMerged := "title local\nline 1\nline 2\nline 3\nfooter remote\n"
@@ -668,7 +722,10 @@ func TestSyncStructuredFilesAndDirtyBinaryConflicts(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error when main Put fails")
 	}
-	bl := loadBaseline(sp.ID)
+	bl, err := readBaseline(sp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	foundCopy := false
 	for k := range bl.Files {
 		if strings.Contains(k, "冲突副本") {
@@ -1014,7 +1071,7 @@ func TestBatchSyncDownloadsUploadsAndStateFlush(t *testing.T) {
 	// Verify base snapshots were persisted into state.
 	for i := 0; i < 6; i++ {
 		rel := fmt.Sprintf("Doc-%02d.md", i)
-		if got := loadBaseSnapshot("spA", rel); got != fmt.Sprintf("# Doc %d\n", i) {
+		if got, err := sdkGetState(baseTextKey("spA", rel)); err != nil || string(got) != fmt.Sprintf("# Doc %d\n", i) {
 			t.Fatalf("missing flushed base snapshot for %s: %q", rel, got)
 		}
 	}

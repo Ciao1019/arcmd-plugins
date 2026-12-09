@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -245,7 +247,9 @@ func runSyncSpaces(cfg map[string]any, trigger string, onlySpaceIDs []string) (s
 		}
 	}
 	if len(syncedOK) > 0 {
-		_ = publishRemoteSpacesIndex(backend, syncedOK, prefixes, bindings)
+		if err := publishRemoteSpacesIndex(backend, syncedOK, prefixes, bindings); err != nil {
+			firstErr = errors.Join(firstErr, fmt.Errorf("发布远端空间索引失败: %w", err))
+		}
 	}
 	rec.DurationMS = time.Since(start).Milliseconds()
 	if firstErr != nil {
@@ -297,15 +301,13 @@ func spacePrefixesWithBindings(spaces []spaceInfo, bindings map[string]spaceBind
 }
 
 func cleanRemoteFolder(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || strings.ContainsAny(raw, `/\`) {
+	// A discovered folder is an existing remote key. Rewriting it could select a
+	// different space, so only check that it is a single usable path segment.
+	if raw == "" || strings.HasPrefix(raw, ".") || raw == "node_modules" ||
+		strings.ContainsAny(raw, `/\`) || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
 		return ""
 	}
-	cleaned := sanitizeSpaceFolder(raw)
-	if strings.HasPrefix(cleaned, ".") || cleaned == "node_modules" {
-		return ""
-	}
-	return cleaned
+	return raw
 }
 
 func spaceBindingsCfg(cfg map[string]any) map[string]spaceBinding {
@@ -341,22 +343,23 @@ func spaceBindingsCfg(cfg map[string]any) map[string]spaceBinding {
 	return out
 }
 
-func loadRemoteSpacesIndex(backend RemoteBackend) (remoteSpacesIndex, bool, error) {
-	data, _, err := backend.Get("", remoteSpacesIndexPath)
+func loadRemoteSpacesIndex(backend RemoteBackend) (remoteSpacesIndex, *RemoteObject, error) {
+	data, meta, err := backend.Get("", remoteSpacesIndexPath)
+	if errors.Is(err, errRemoteNotFound) {
+		return remoteSpacesIndex{Version: 1, Spaces: map[string]remoteSpaceEntry{}}, nil, nil
+	}
 	if err != nil {
-		if errors.Is(err, errRemoteNotFound) {
-			return remoteSpacesIndex{Version: 1, Spaces: map[string]remoteSpaceEntry{}}, false, nil
-		}
-		return remoteSpacesIndex{}, false, err
+		return remoteSpacesIndex{}, nil, err
 	}
 	var idx remoteSpacesIndex
-	if err := json.Unmarshal(data, &idx); err != nil || idx.Spaces == nil {
-		return remoteSpacesIndex{Version: 1, Spaces: map[string]remoteSpaceEntry{}}, false, nil
+	if err := json.Unmarshal(data, &idx); err != nil {
+		return remoteSpacesIndex{}, nil, fmt.Errorf("无法读取远端空间索引: %w", err)
 	}
-	if idx.Version == 0 {
-		idx.Version = 1
+	if idx.Spaces == nil || idx.Version > 1 || idx.Version < 0 {
+		return remoteSpacesIndex{}, nil, errors.New("不支持的远端空间索引格式")
 	}
-	return idx, true, nil
+	idx.Version = 1
+	return idx, &meta, nil
 }
 
 func listRemoteSpaces(backend RemoteBackend) ([]remoteSpaceEntry, error) {
@@ -364,14 +367,14 @@ func listRemoteSpaces(backend RemoteBackend) ([]remoteSpaceEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	idx, _, idxErr := loadRemoteSpacesIndex(backend)
-	if idxErr != nil {
-		idx = remoteSpacesIndex{Version: 1, Spaces: map[string]remoteSpaceEntry{}}
+	idx, _, err := loadRemoteSpacesIndex(backend)
+	if err != nil {
+		return nil, err
 	}
 	seen := map[string]bool{}
 	out := make([]remoteSpaceEntry, 0, len(folders))
 	for _, folder := range folders {
-		if folder == "" || strings.HasPrefix(folder, ".") || strings.Contains(folder, "/") || seen[folder] {
+		if cleanRemoteFolder(folder) == "" || seen[folder] {
 			continue
 		}
 		seen[folder] = true
@@ -401,50 +404,113 @@ func listRemoteSpaces(backend RemoteBackend) ([]remoteSpaceEntry, error) {
 	return out, nil
 }
 
+type spaceIndexChange struct {
+	key   string
+	base  *remoteSpaceEntry
+	local remoteSpaceEntry
+}
+
 func publishRemoteSpacesIndex(backend RemoteBackend, synced []spaceInfo, prefixes map[string]string, bindings map[string]spaceBinding) error {
-	idx, _, err := loadRemoteSpacesIndex(backend)
-	if err != nil {
-		return err
-	}
-	if idx.Spaces == nil {
-		idx.Spaces = map[string]remoteSpaceEntry{}
-	}
-	dirty := false
-	nowStr := time.Now().UTC().Format(time.RFC3339)
+	var changes []spaceIndexChange
 	for _, sp := range synced {
 		folder := prefixes[sp.ID]
 		if folder == "" {
 			continue
 		}
-		prev, existed := idx.Spaces[folder]
-		remoteID := prev.RemoteID
-		if remoteID == "" {
-			if b, ok := bindings[sp.ID]; ok && b.RemoteID != "" {
-				remoteID = b.RemoteID
-			}
-		}
+		remoteID := bindings[sp.ID].RemoteID
 		if remoteID == "" {
 			remoteID = sp.ID
 		}
-		next := remoteSpaceEntry{
-			Folder:          folder,
-			RemoteID:        remoteID,
-			Name:            sp.Name,
-			Icon:            sp.Icon,
-			Symbol:          sp.Symbol,
-			Color:           sp.Color,
-			Theme:           cloneThemeInfo(sp.Theme),
-			AttachmentsDir:  sp.AttachmentsDir,
-			PerDocAssets:    sp.PerDocAssets,
-			DocSubdirAssets: sp.DocSubdirAssets,
-			AssetsDirName:   sp.AssetsDirName,
-			UpdatedAt:       prev.UpdatedAt,
+		change := spaceIndexChange{
+			key: "space_meta_" + sha256HexBytes([]byte(sp.ID+"\x00"+backend.TargetID(folder))) + ".json",
+			local: remoteSpaceEntry{
+				Folder: folder, RemoteID: remoteID,
+				Name: sp.Name, Icon: sp.Icon, Symbol: sp.Symbol, Color: sp.Color, Theme: sp.Theme,
+				AttachmentsDir: sp.AttachmentsDir, PerDocAssets: sp.PerDocAssets,
+				DocSubdirAssets: sp.DocSubdirAssets, AssetsDirName: sp.AssetsDirName,
+			},
 		}
-		if !existed || !remoteSpaceMetaEqual(prev, next) {
-			next.UpdatedAt = nowStr
-			idx.Spaces[folder] = next
-			dirty = true
+		raw, err := sdkGetState(change.key)
+		if err != nil {
+			return err
 		}
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &change.base); err != nil {
+				return err
+			}
+		}
+		changes = append(changes, change)
+	}
+	for range 4 {
+		err := updateRemoteSpacesIndex(backend, changes)
+		if errors.Is(err, errIndexChanged) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for _, ch := range changes {
+			if ch.base != nil && reflect.DeepEqual(*ch.base, ch.local) {
+				continue
+			}
+			raw, err := json.Marshal(ch.local)
+			if err != nil {
+				return err
+			}
+			if err := sdkSetState(ch.key, raw); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return errIndexChanged
+}
+
+// A bound device may have a local alias or an older theme. Only publish
+// fields changed on this device since its last successful sync to this target.
+func (ch spaceIndexChange) merge(remote remoteSpaceEntry) remoteSpaceEntry {
+	base, local := ch.base, ch.local
+	if base != nil {
+		if local.Name != base.Name {
+			remote.Name = local.Name
+		}
+		if local.Icon != base.Icon || local.Symbol != base.Symbol {
+			remote.Icon, remote.Symbol = local.Icon, local.Symbol
+		}
+		if local.Color != base.Color || !reflect.DeepEqual(local.Theme, base.Theme) {
+			remote.Color, remote.Theme = local.Color, local.Theme
+		}
+		if local.AttachmentsDir != base.AttachmentsDir || local.PerDocAssets != base.PerDocAssets || local.DocSubdirAssets != base.DocSubdirAssets || local.AssetsDirName != base.AssetsDirName {
+			remote.AttachmentsDir, remote.PerDocAssets = local.AttachmentsDir, local.PerDocAssets
+			remote.DocSubdirAssets, remote.AssetsDirName = local.DocSubdirAssets, local.AssetsDirName
+		}
+	}
+	if remote.RemoteID == "" {
+		remote.RemoteID = local.RemoteID
+	}
+	remote.Folder = local.Folder
+	return remote
+}
+
+func updateRemoteSpacesIndex(backend RemoteBackend, changes []spaceIndexChange) error {
+	idx, previous, err := loadRemoteSpacesIndex(backend)
+	if err != nil {
+		return err
+	}
+	dirty := false
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	for _, change := range changes {
+		folder := change.local.Folder
+		next := change.local
+		if prev, ok := idx.Spaces[folder]; ok {
+			next = change.merge(prev)
+			if reflect.DeepEqual(prev, next) {
+				continue
+			}
+		}
+		next.UpdatedAt = nowStr
+		idx.Spaces[folder] = next
+		dirty = true
 	}
 	if !dirty {
 		return nil
@@ -453,37 +519,14 @@ func publishRemoteSpacesIndex(backend RemoteBackend, synced []spaceInfo, prefixe
 	if err != nil {
 		return err
 	}
-	_, err = backend.Put("", remoteSpacesIndexPath, append(raw, '\n'))
-	return err
-}
-
-func cloneThemeInfo(t *spaceThemeInfo) *spaceThemeInfo {
-	if t == nil {
-		return nil
-	}
-	cp := *t
-	cp.Colors = slices.Clone(t.Colors)
-	return &cp
-}
-
-func remoteSpaceMetaEqual(a, b remoteSpaceEntry) bool {
-	if a.Folder != b.Folder || a.RemoteID != b.RemoteID || a.Name != b.Name ||
-		a.Icon != b.Icon || a.Symbol != b.Symbol || a.Color != b.Color ||
-		a.AttachmentsDir != b.AttachmentsDir || a.PerDocAssets != b.PerDocAssets ||
-		a.DocSubdirAssets != b.DocSubdirAssets || a.AssetsDirName != b.AssetsDirName {
-		return false
-	}
-	if (a.Theme == nil) != (b.Theme == nil) {
-		return false
-	}
-	if a.Theme != nil {
-		if a.Theme.Intensity != b.Theme.Intensity || a.Theme.Noise != b.Theme.Noise ||
-			a.Theme.Appearance != b.Theme.Appearance || a.Theme.TimeGradient != b.Theme.TimeGradient ||
-			!slices.Equal(a.Theme.Colors, b.Theme.Colors) {
-			return false
+	var etag string
+	if previous != nil {
+		etag = previous.ETag
+		if etag == "" {
+			return errors.New("远端未提供空间索引的 ETag，无法安全更新")
 		}
 	}
-	return true
+	return backend.PutSpacesIndex(append(raw, '\n'), etag)
 }
 
 func sanitizeSpaceFolder(name string) string {
@@ -526,41 +569,19 @@ func isTextSyncFile(rel string) bool {
 	return false
 }
 
-func saveBaseSnapshot(spaceID, rel string, data []byte) {
-	if !isTextSyncFile(rel) || len(data) > maxBaseSnapshotBytes {
-		return
-	}
-	_ = sdkSetState(baseTextKey(spaceID, rel), data)
-}
-
-func loadBaseSnapshot(spaceID, rel string) string {
-	if !isTextSyncFile(rel) {
-		return ""
-	}
-	b, err := sdkGetState(baseTextKey(spaceID, rel))
-	if err != nil || len(b) == 0 {
-		return ""
-	}
-	return string(b)
-}
-
-func deleteBaseSnapshot(spaceID, rel string) {
-	if !isTextSyncFile(rel) {
-		return
-	}
-	_ = sdkDeleteState(baseTextKey(spaceID, rel))
-}
-
 type syncStateBuffer struct {
+	baseline        syncBaseline
 	pendingBases    map[string][]byte
+	pendingDeletes  map[string]bool
 	pendingBytes    int
 	conflicts       []syncConflictItem
 	conflictsLoaded bool
 	conflictsDirty  bool
+	err             error
 }
 
-func newSyncStateBuffer() *syncStateBuffer {
-	return &syncStateBuffer{pendingBases: map[string][]byte{}}
+func newSyncStateBuffer(base syncBaseline) *syncStateBuffer {
+	return &syncStateBuffer{baseline: base, pendingBases: map[string][]byte{}, pendingDeletes: map[string]bool{}}
 }
 
 func (b *syncStateBuffer) saveBase(spaceID, rel string, data []byte) {
@@ -568,24 +589,27 @@ func (b *syncStateBuffer) saveBase(spaceID, rel string, data []byte) {
 		return
 	}
 	key := baseTextKey(spaceID, rel)
-	if prev, ok := b.pendingBases[key]; ok {
-		b.pendingBytes -= len(prev)
-	}
+	delete(b.pendingDeletes, key)
+	b.pendingBytes -= len(b.pendingBases[key])
 	b.pendingBases[key] = append([]byte(nil), data...)
 	b.pendingBytes += len(data)
-	if len(b.pendingBases) >= stateBatchFlushCount || b.pendingBytes >= stateBatchFlushBytes {
-		b.flushBases()
-	}
 }
 
-func (b *syncStateBuffer) loadBase(spaceID, rel string) string {
-	if !isTextSyncFile(rel) {
-		return ""
+func (b *syncStateBuffer) loadBase(spaceID, rel string) (string, error) {
+	entry, ok := b.baseline.Files[rel]
+	if !ok || entry.LocalSHA256 == "" {
+		return "", nil
 	}
-	if data, ok := b.pendingBases[baseTextKey(spaceID, rel)]; ok {
-		return string(data)
+	data, err := sdkGetState(baseTextKey(spaceID, rel))
+	if err != nil {
+		return "", err
 	}
-	return loadBaseSnapshot(spaceID, rel)
+	// An interrupted write can leave this snapshot newer than the durable
+	// baseline. Only that baseline's exact content is a shared ancestor.
+	if sha256HexBytes(data) != entry.LocalSHA256 {
+		return "", nil
+	}
+	return string(data), nil
 }
 
 func (b *syncStateBuffer) deleteBase(spaceID, rel string) {
@@ -593,33 +617,37 @@ func (b *syncStateBuffer) deleteBase(spaceID, rel string) {
 		return
 	}
 	key := baseTextKey(spaceID, rel)
-	if prev, ok := b.pendingBases[key]; ok {
-		b.pendingBytes -= len(prev)
-		delete(b.pendingBases, key)
-	}
-	_ = sdkDeleteState(key)
+	b.pendingBytes -= len(b.pendingBases[key])
+	delete(b.pendingBases, key)
+	b.pendingDeletes[key] = true
 }
 
-func (b *syncStateBuffer) flushBases() {
-	if len(b.pendingBases) == 0 {
-		return
+func (b *syncStateBuffer) flushBases() error {
+	if err := sdkSetStateBatch(b.pendingBases); err != nil {
+		return err
 	}
-	_ = sdkSetStateBatch(b.pendingBases)
 	clear(b.pendingBases)
 	b.pendingBytes = 0
+	for key := range b.pendingDeletes {
+		if err := sdkDeleteState(key); err != nil {
+			return err
+		}
+		delete(b.pendingDeletes, key)
+	}
+	return nil
 }
 
 func (b *syncStateBuffer) ensureConflicts() {
 	if b.conflictsLoaded {
 		return
 	}
-	b.conflicts = loadConflictItems()
 	b.conflictsLoaded = true
+	b.conflicts, b.err = readConflictItems()
 }
 
 func (b *syncStateBuffer) removeConflict(spaceID, rel string) {
 	b.ensureConflicts()
-	if len(b.conflicts) == 0 {
+	if b.err != nil || len(b.conflicts) == 0 {
 		return
 	}
 	kept := make([]syncConflictItem, 0, len(b.conflicts))
@@ -637,6 +665,9 @@ func (b *syncStateBuffer) removeConflict(spaceID, rel string) {
 
 func (b *syncStateBuffer) recordConflict(item syncConflictItem) {
 	b.ensureConflicts()
+	if b.err != nil {
+		return
+	}
 	filtered := make([]syncConflictItem, 0, len(b.conflicts)+1)
 	filtered = append(filtered, item)
 	for _, existing := range b.conflicts {
@@ -652,87 +683,59 @@ func (b *syncStateBuffer) recordConflict(item syncConflictItem) {
 	b.conflictsDirty = true
 }
 
-func (b *syncStateBuffer) flushConflicts() {
+func (b *syncStateBuffer) flushAll() error {
+	if b.err != nil {
+		return b.err
+	}
+	if err := b.flushBases(); err != nil {
+		return err
+	}
 	if !b.conflictsDirty {
-		return
-	}
-	b.conflictsDirty = false
-	if len(b.conflicts) == 0 {
-		_ = sdkDeleteState(conflictsStateKey)
-		return
-	}
-	if data, err := json.Marshal(b.conflicts); err == nil {
-		_ = sdkSetState(conflictsStateKey, data)
-	}
-}
-
-func (b *syncStateBuffer) flushAll() {
-	b.flushBases()
-	b.flushConflicts()
-}
-
-func loadConflictItems() []syncConflictItem {
-	raw, err := sdkGetState(conflictsStateKey)
-	if err != nil || len(raw) == 0 {
 		return nil
 	}
-	var items []syncConflictItem
-	_ = json.Unmarshal(raw, &items)
-	return items
-}
-
-func recordConflictItem(item syncConflictItem) {
-	items := loadConflictItems()
-	filtered := make([]syncConflictItem, 0, len(items)+1)
-	filtered = append(filtered, item)
-	for _, existing := range items {
-		if existing.SpaceID == item.SpaceID && existing.Path == item.Path {
-			continue
+	if len(b.conflicts) == 0 {
+		if err := sdkDeleteState(conflictsStateKey); err != nil {
+			return err
 		}
-		filtered = append(filtered, existing)
-	}
-	if len(filtered) > 50 {
-		filtered = filtered[:50]
-	}
-	if b, err := json.Marshal(filtered); err == nil {
-		_ = sdkSetState(conflictsStateKey, b)
-	}
-}
-
-func removeConflictItem(spaceID, rel string) {
-	items := loadConflictItems()
-	if len(items) == 0 {
-		return
-	}
-	kept := make([]syncConflictItem, 0, len(items))
-	for _, existing := range items {
-		if existing.SpaceID == spaceID && existing.Path == rel {
-			continue
+	} else {
+		data, err := json.Marshal(b.conflicts)
+		if err != nil {
+			return err
 		}
-		kept = append(kept, existing)
+		if err := sdkSetState(conflictsStateKey, data); err != nil {
+			return err
+		}
 	}
-	if len(kept) == len(items) {
-		return
-	}
-	if len(kept) == 0 {
-		_ = sdkDeleteState(conflictsStateKey)
-		return
-	}
-	if b, err := json.Marshal(kept); err == nil {
-		_ = sdkSetState(conflictsStateKey, b)
-	}
+	b.conflictsDirty = false
+	return nil
 }
 
-func loadBaseline(spaceID string) syncBaseline {
-	raw, err := sdkGetState(baselineKey(spaceID))
+func readConflictItems() ([]syncConflictItem, error) {
+	raw, err := sdkGetState(conflictsStateKey)
 	if err != nil || len(raw) == 0 {
-		return syncBaseline{Version: 1, Files: map[string]baselineEntry{}}
+		return nil, err
+	}
+	var items []syncConflictItem
+	err = json.Unmarshal(raw, &items)
+	return items, err
+}
+
+func readBaseline(spaceID string) (syncBaseline, error) {
+	raw, err := sdkGetState(baselineKey(spaceID))
+	if err != nil {
+		return syncBaseline{}, err
+	}
+	if len(raw) == 0 {
+		return syncBaseline{Version: 1, Files: map[string]baselineEntry{}}, nil
 	}
 	var b syncBaseline
-	if json.Unmarshal(raw, &b) != nil || b.Files == nil {
-		return syncBaseline{Version: 1, Files: map[string]baselineEntry{}}
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return syncBaseline{}, err
 	}
-	return b
+	if b.Files == nil {
+		return syncBaseline{}, errors.New("invalid sync baseline: missing files")
+	}
+	return b, nil
 }
 
 func saveBaseline(spaceID string, b syncBaseline) error {
@@ -758,7 +761,10 @@ func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats
 		return stats, err
 	}
 	targetID := backend.TargetID(prefix)
-	base := loadBaseline(sp.ID)
+	base, err := readBaseline(sp.ID)
+	if err != nil {
+		return stats, err
+	}
 	if base.Target != "" && targetID != "" && base.Target != targetID {
 		// Remote target changed (space renamed, prefix/bucket/provider changed, or duplicate space disambiguated);
 		// reset baseline so untouched local files are not treated as remotely deleted.
@@ -776,7 +782,7 @@ func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats
 	}
 	remoteMap := make(map[string]RemoteObject, len(remoteList))
 	for _, r := range remoteList {
-		if !isSafeSyncPathIn(r.Path, sp.AttachmentsDir) {
+		if !isSafeSyncPathIn(r.Path, sp.AttachmentsDir, sp.AssetsDirName) {
 			if _, ok := localMap[r.Path]; ok && isBasicSafePath(r.Path) {
 				remoteMap[r.Path] = r
 				continue
@@ -805,7 +811,7 @@ func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats
 	}
 	sort.Strings(paths)
 
-	stateBuf := newSyncStateBuffer()
+	stateBuf := newSyncStateBuffer(base)
 	type preparedPut struct {
 		data []byte
 		meta spaceFileMeta
@@ -908,6 +914,14 @@ func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats
 
 	opsSinceCheckpoint := 0
 	for idx, rel := range paths {
+		if stateBuf.err != nil {
+			return stats, stateBuf.err
+		}
+		if len(stateBuf.pendingBases)+len(stateBuf.pendingDeletes) >= stateBatchFlushCount || stateBuf.pendingBytes >= stateBatchFlushBytes {
+			if err := stateBuf.flushBases(); err != nil {
+				return stats, err
+			}
+		}
 		loc, hasLoc := localMap[rel]
 		rem, hasRem := remoteMap[rel]
 		prev, hasBase := base.Files[rel]
@@ -1033,7 +1047,7 @@ func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats
 						continue
 					}
 					isDirty := he.Code == "dirty" || curMeta.Dirty
-					cf, cerr := mergeOrStageConflictBuf(stateBuf, backend, sp, prefix, rel, rMeta, data, curData, curMeta.SHA256, isDirty)
+					cf, cerr := mergeOrStageConflict(stateBuf, backend, sp, prefix, rel, rMeta, data, curData, curMeta.SHA256, isDirty)
 					if cf.BinaryCopyPath != "" && cerr != nil {
 						next.Files[cf.BinaryCopyPath] = cf.BinaryCopyEntry
 					}
@@ -1074,7 +1088,7 @@ func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats
 				stats.Unchanged++
 				continue
 			}
-			cf, err := mergeOrStageConflictBuf(stateBuf, backend, sp, prefix, rel, rMeta, rData, lData, lMeta.SHA256, loc.Dirty)
+			cf, err := mergeOrStageConflict(stateBuf, backend, sp, prefix, rel, rMeta, rData, lData, lMeta.SHA256, loc.Dirty)
 			if cf.BinaryCopyPath != "" && err != nil {
 				next.Files[cf.BinaryCopyPath] = cf.BinaryCopyEntry
 			}
@@ -1181,7 +1195,7 @@ func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats
 							continue
 						}
 						isDirty := he.Code == "dirty" || curMeta.Dirty
-						cf, cerr := mergeOrStageConflictBuf(stateBuf, backend, sp, prefix, rel, rMeta, rData, curData, curMeta.SHA256, isDirty)
+						cf, cerr := mergeOrStageConflict(stateBuf, backend, sp, prefix, rel, rMeta, rData, curData, curMeta.SHA256, isDirty)
 						if cf.BinaryCopyPath != "" && cerr != nil {
 							next.Files[cf.BinaryCopyPath] = cf.BinaryCopyEntry
 						}
@@ -1229,7 +1243,7 @@ func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats
 					stats.Unchanged++
 					continue
 				}
-				cf, err := mergeOrStageConflictBuf(stateBuf, backend, sp, prefix, rel, rMeta, rData, lData, lMeta.SHA256, loc.Dirty)
+				cf, err := mergeOrStageConflict(stateBuf, backend, sp, prefix, rel, rMeta, rData, lData, lMeta.SHA256, loc.Dirty)
 				if cf.BinaryCopyPath != "" && err != nil {
 					next.Files[cf.BinaryCopyPath] = cf.BinaryCopyEntry
 				}
@@ -1343,13 +1357,19 @@ func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats
 			opsSinceCheckpoint += afterOps - beforeOps
 			if opsSinceCheckpoint >= checkpointEveryOps && idx+1 < len(paths) {
 				opsSinceCheckpoint = 0
-				stateBuf.flushAll()
-				_ = checkpointBaseline(sp.ID, targetID, next, base, paths[idx+1:])
+				if err := stateBuf.flushAll(); err != nil {
+					return stats, err
+				}
+				if err := checkpointBaseline(sp.ID, targetID, next, base, paths[idx+1:]); err != nil {
+					return stats, err
+				}
 			}
 		}
 	}
 
-	stateBuf.flushAll()
+	if err := stateBuf.flushAll(); err != nil {
+		return stats, err
+	}
 	if err := saveBaseline(sp.ID, next); err != nil {
 		keepErr(err)
 	}
@@ -1394,23 +1414,12 @@ type conflictResult struct {
 //     stages the Base / Local / Remote versions in conflicts.json WITHOUT creating
 //     any "(冲突副本 ...)" clutter files, so ArcMD opens the 3-Way Merge dialog directly.
 //   - Only non-text binary files fall back to a conflict copy.
-func mergeOrStageConflict(backend RemoteBackend, sp spaceInfo, prefix, rel string, rMeta RemoteObject, remoteData, localData []byte, localSHA string, isDirty bool) (conflictResult, error) {
-	return mergeOrStageConflictBuf(nil, backend, sp, prefix, rel, rMeta, remoteData, localData, localSHA, isDirty)
-}
-
-func mergeOrStageConflictBuf(buf *syncStateBuffer, backend RemoteBackend, sp spaceInfo, prefix, rel string, rMeta RemoteObject, remoteData, localData []byte, localSHA string, isDirty bool) (conflictResult, error) {
-	loadBase := loadBaseSnapshot
-	saveBase := saveBaseSnapshot
-	removeConflict := removeConflictItem
-	recordConflict := recordConflictItem
-	if buf != nil {
-		loadBase = buf.loadBase
-		saveBase = buf.saveBase
-		removeConflict = buf.removeConflict
-		recordConflict = buf.recordConflict
-	}
+func mergeOrStageConflict(buf *syncStateBuffer, backend RemoteBackend, sp spaceInfo, prefix, rel string, rMeta RemoteObject, remoteData, localData []byte, localSHA string, isDirty bool) (conflictResult, error) {
 	if isTextSyncFile(rel) && len(remoteData) <= maxBaseSnapshotBytes && len(localData) <= maxBaseSnapshotBytes {
-		baseText := loadBase(sp.ID, rel)
+		baseText, err := buf.loadBase(sp.ID, rel)
+		if err != nil {
+			return conflictResult{}, err
+		}
 		if !isDirty && baseText != "" && localSHA != "" {
 			if merged, ok := threeWayAutoMerge(baseText, string(localData), string(remoteData)); ok {
 				mergedBytes := []byte(merged)
@@ -1418,14 +1427,14 @@ func mergeOrStageConflictBuf(buf *syncStateBuffer, backend RemoteBackend, sp spa
 				if werr == nil {
 					upMeta, uerr := backend.Put(prefix, rel, mergedBytes)
 					if uerr == nil {
-						removeConflict(sp.ID, rel)
-						saveBase(sp.ID, rel, mergedBytes)
+						buf.removeConflict(sp.ID, rel)
+						buf.saveBase(sp.ID, rel, mergedBytes)
 						return conflictResult{
 							AutoMerged:  true,
 							MergedEntry: makeBaseline(written, upMeta),
 						}, nil
 					}
-					removeConflict(sp.ID, rel)
+					buf.removeConflict(sp.ID, rel)
 					return conflictResult{
 						MergedPendingUpload: true,
 						PendingEntry: baselineEntry{
@@ -1442,7 +1451,7 @@ func mergeOrStageConflictBuf(buf *syncStateBuffer, backend RemoteBackend, sp spa
 		}
 
 		// Stage for interactive IDEA 3-Way Merge — zero "(冲突副本 ...)" files!
-		recordConflict(syncConflictItem{
+		buf.recordConflict(syncConflictItem{
 			SpaceID:       sp.ID,
 			SpaceName:     sp.Name,
 			Path:          rel,
@@ -1599,10 +1608,10 @@ func containsDirSeq(dirParts, attParts []string) bool {
 }
 
 func isSafeSyncPath(rel string) bool {
-	return isSafeSyncPathIn(rel, "")
+	return isSafeSyncPathIn(rel, "", "")
 }
 
-func isSafeSyncPathIn(rel, attachmentsDir string) bool {
+func isSafeSyncPathIn(rel, attachmentsDir, assetsDirName string) bool {
 	if !isBasicSafePath(rel) {
 		return false
 	}
@@ -1613,7 +1622,7 @@ func isSafeSyncPathIn(rel, attachmentsDir string) bool {
 	if parts[0] == ".arcmd" {
 		dirParts = parts[2 : len(parts)-1]
 	}
-	if slices.ContainsFunc(dirParts, isAssetsDirName) || containsDirSeq(dirParts, attParts) {
+	if slices.Contains(dirParts, assetsDirName) || slices.ContainsFunc(dirParts, isAssetsDirName) || containsDirSeq(dirParts, attParts) {
 		return true
 	}
 	low := strings.ToLower(base)

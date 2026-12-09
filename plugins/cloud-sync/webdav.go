@@ -458,6 +458,14 @@ func (c *webdavClient) GetBatch(prefix string, rels []string) ([]RemoteGetResult
 	return out, nil
 }
 
+func (c *webdavClient) PutSpacesIndex(data []byte, etag string) error {
+	if err := c.ensureDir("", path.Dir(remoteSpacesIndexPath)); err != nil {
+		return err
+	}
+	target := c.urlFor(c.root, remoteSpacesIndexPath)
+	return indexPutResult(sdkDoHTTP(http.MethodPut, target, c.headers(indexPutHeaders(etag)), data, c.allowInsecure))
+}
+
 func (c *webdavClient) Put(prefix, rel string, data []byte) (RemoteObject, error) {
 	dir := path.Dir(rel)
 	if dir == "." {

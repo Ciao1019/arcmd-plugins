@@ -281,6 +281,10 @@ func (c *s3Client) GetBatch(prefix string, rels []string) ([]RemoteGetResult, er
 	return out, nil
 }
 
+func (c *s3Client) PutSpacesIndex(data []byte, etag string) error {
+	return indexPutResult(c.do(http.MethodPut, joinSlash(c.prefix, remoteSpacesIndexPath), nil, indexPutHeaders(etag), data))
+}
+
 func (c *s3Client) Put(prefix, rel string, data []byte) (RemoteObject, error) {
 	key := joinSlash(c.prefix, prefix, rel)
 	headers := map[string]string{

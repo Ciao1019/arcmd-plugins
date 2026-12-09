@@ -2,9 +2,13 @@ package main
 
 import (
 	"errors"
+	"fmt"
+	"net/http"
 	"path"
 	"strings"
 )
+
+var errIndexChanged = errors.New("其他设备正在更新远端空间索引，请重试")
 
 var errRemoteNotFound = errors.New("remote object not found")
 
@@ -41,10 +45,35 @@ type RemoteBackend interface {
 	TargetID(prefix string) string
 	Test() error
 	ListSpaces() ([]string, error)
+	// PutSpacesIndex creates the index if etag is empty, or replaces the matching revision.
+	PutSpacesIndex(data []byte, etag string) error
 	List(prefix string) ([]RemoteObject, error)
 	Get(prefix, rel string) ([]byte, RemoteObject, error)
 	Put(prefix, rel string, data []byte) (RemoteObject, error)
 	Delete(prefix, rel string) error
+}
+
+func indexPutHeaders(etag string) map[string]string {
+	headers := map[string]string{"Content-Type": mimeForPath(remoteSpacesIndexPath)}
+	if etag == "" {
+		headers["If-None-Match"] = "*"
+	} else {
+		headers["If-Match"] = `"` + etag + `"`
+	}
+	return headers
+}
+
+func indexPutResult(resp httpResponse, err error) error {
+	if err != nil {
+		return err
+	}
+	if resp.Status == http.StatusPreconditionFailed || resp.Status == http.StatusConflict {
+		return errIndexChanged
+	}
+	if resp.Status < 200 || resp.Status >= 300 {
+		return fmt.Errorf("上传远端空间索引失败 (HTTP %d)", resp.Status)
+	}
+	return nil
 }
 
 // BatchRemoteBackend is optionally implemented by backends supporting concurrent batch transfers.
