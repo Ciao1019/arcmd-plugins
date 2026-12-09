@@ -491,11 +491,11 @@ func (c *webdavClient) PutSpacesIndex(data []byte, previous *indexRevision) erro
 	if meta, ok := c.statFile(target); ok {
 		if headers, err = indexPutHeaders(&indexRevision{etag: meta.ETag}); err == nil {
 			readHeaders := map[string]string{"If-Match": headers["If-Match"]}
-			err := c.verifyIndexContents(target, readHeaders, previous.contentHash)
+			preconditionFailed, err := c.verifyIndexContents(target, readHeaders, previous.contentHash)
 			if err == nil {
-				err = indexPutResult(c.do(http.MethodPut, target, headers, data))
+				return indexPutResult(c.do(http.MethodPut, target, headers, data))
 			}
-			if !errors.Is(err, errIndexChanged) {
+			if !preconditionFailed {
 				return err
 			}
 			// Some servers never accept the strong DAV property for the HTTP
@@ -505,22 +505,25 @@ func (c *webdavClient) PutSpacesIndex(data []byte, previous *indexRevision) erro
 	return c.putLockedIndex(target, data, previous.contentHash)
 }
 
-func (c *webdavClient) verifyIndexContents(target string, headers map[string]string, expectedHash string) error {
+func (c *webdavClient) verifyIndexContents(target string, headers map[string]string, expectedHash string) (bool, error) {
 	resp, err := c.do(http.MethodGet, target, headers, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if resp.Status == http.StatusNotFound || resp.Status == http.StatusPreconditionFailed {
-		return errIndexChanged
+	if resp.Status == http.StatusPreconditionFailed {
+		return true, errIndexChanged
+	}
+	if resp.Status == http.StatusNotFound {
+		return false, errIndexChanged
 	}
 	data, _, err := parseDAVGetResponse(remoteSpacesIndexPath, resp)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if sha256HexBytes(data) != expectedHash {
-		return errIndexChanged
+		return false, errIndexChanged
 	}
-	return nil
+	return false, nil
 }
 
 // A weak ETag cannot guard an If-Match write. Take an exclusive DAV write lock,
@@ -550,7 +553,7 @@ func (c *webdavClient) putLockedIndex(target string, data []byte, expectedHash s
 		}
 		err = errors.Join(err, unlockErr)
 	}()
-	if err := c.verifyIndexContents(target, nil, expectedHash); err != nil {
+	if _, err := c.verifyIndexContents(target, nil, expectedHash); err != nil {
 		return err
 	}
 	return indexPutResult(c.do(http.MethodPut, target, map[string]string{

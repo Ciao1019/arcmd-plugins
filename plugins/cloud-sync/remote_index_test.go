@@ -182,16 +182,20 @@ func TestDAVWeakIndexValidatorPreservesConcurrentUpdates(t *testing.T) {
 		name                  string
 		property              string
 		conditionalReadStatus int
+		conditionalReadBody   string
+		putStatus             int
 		underLock             string
 		lockStatus            int
 		wantPut               bool
 		wantChanged           bool
 	}{
-		{"strong DAV property", `"stored"`, 200, "", 0, true, false},
-		{"weak GET refuses DAV validator", `"stored"`, 412, original, 200, true, false},
-		{"only weak validator", `W/"stored"`, 0, original, 200, true, false},
-		{"concurrent writer before lock", `W/"stored"`, 0, changed, 200, false, true},
-		{"locking unavailable", `W/"stored"`, 0, "", 405, false, false},
+		{"strong DAV property", `"stored"`, 200, original, 204, "", 0, true, false},
+		{"concurrent writer on strong DAV property", `"stored"`, 200, changed, 0, "", 0, false, true},
+		{"concurrent writer before PUT on strong DAV property", `"stored"`, 200, original, 412, "", 0, false, true},
+		{"weak GET refuses DAV validator", `"stored"`, 412, original, 204, original, 200, true, false},
+		{"only weak validator", `W/"stored"`, 0, "", 204, original, 200, true, false},
+		{"concurrent writer before lock", `W/"stored"`, 0, "", 0, changed, 200, false, true},
+		{"locking unavailable", `W/"stored"`, 0, "", 0, "", 405, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := testDAV(t, "https://dav.example", "")
@@ -212,7 +216,7 @@ func TestDAVWeakIndexValidatorPreservesConcurrentUpdates(t *testing.T) {
 						if tag != `"stored"` || tc.conditionalReadStatus == 0 {
 							t.Fatalf("unexpected conditional read %q", tag)
 						}
-						return hostReply{OK: true, Status: tc.conditionalReadStatus}, []byte(original), nil
+						return hostReply{OK: true, Status: tc.conditionalReadStatus}, []byte(tc.conditionalReadBody), nil
 					}
 					data := original
 					if locked {
@@ -235,7 +239,7 @@ func TestDAVWeakIndexValidatorPreservesConcurrentUpdates(t *testing.T) {
 					locked, unlocked = false, true
 					return hostReply{OK: true, Status: 204}, nil, nil
 				case "PUT":
-					if !tc.wantPut || string(body) != "new" {
+					if tc.putStatus == 0 || string(body) != "new" {
 						t.Fatal("unexpected index overwrite")
 					}
 					if locked {
@@ -245,8 +249,8 @@ func TestDAVWeakIndexValidatorPreservesConcurrentUpdates(t *testing.T) {
 					} else if req.Headers["If-Match"] != `"stored"` {
 						t.Fatal("missing strong If-Match")
 					}
-					put = true
-					return hostReply{OK: true, Status: 204}, nil, nil
+					put = tc.putStatus >= 200 && tc.putStatus < 300
+					return hostReply{OK: true, Status: tc.putStatus}, nil, nil
 				default:
 					t.Fatalf("unexpected %s", req.Method)
 					return hostReply{}, nil, nil

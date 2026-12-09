@@ -59,6 +59,7 @@ jobs:
                 # repository revision. Compare both sources with today's builder
                 # before keeping the original release asset and its digest.
                 mkdir "$tmpdir/source"
+                git fetch --no-tags origin "+refs/tags/$tag:refs/tags/$tag"
                 git archive "refs/tags/$tag" | tar -x -C "$tmpdir/source"
                 (cd "$tmpdir/source" && go run "$GITHUB_WORKSPACE/scripts/build_catalog.go" -out "$tmpdir/rebuilt")
                 if ! cmp -s "$tmpdir/rebuilt/$zipfile" "dist/$zipfile"; then
