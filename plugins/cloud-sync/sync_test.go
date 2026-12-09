@@ -374,10 +374,10 @@ func (b *memBackend) Put(prefix, rel string, data []byte) (RemoteObject, error) 
 	return b.putLocked(prefix, rel, data)
 }
 
-func (b *memBackend) PutSpacesIndex(data []byte, etag string) error {
+func (b *memBackend) PutSpacesIndex(data []byte, previous *indexRevision) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if current, ok := b.objects[remoteSpacesIndexPath]; ok != (etag != "") || current.etag != etag {
+	if current, ok := b.objects[remoteSpacesIndexPath]; ok != (previous != nil) || ok && current.etag != previous.etag {
 		return errIndexChanged
 	}
 	_, err := b.putLocked("", remoteSpacesIndexPath, data)
@@ -849,6 +849,16 @@ func TestS3ProtocolTestPrefixNoRedirectHeadModTimeAndNormalization(t *testing.T)
 
 	t.Run("List trims leading slash from non-standard S3 key", func(t *testing.T) {
 		setNativeHostBridge(func(reqFrame []byte) ([]byte, error) {
+			var req hostRequest
+			if _, err := decodeTestFrame(reqFrame, &req); err != nil {
+				return nil, err
+			}
+			if req.Method == http.MethodHead {
+				if !strings.HasSuffix(req.URL, "/my-notes/ArcMD/Work/Notes.md") {
+					t.Fatalf("unexpected object probe: %s", req.URL)
+				}
+				return encodeTestFrame(hostReply{OK: true, Status: 200, Headers: map[string]string{"ETag": `"e1"`, "Content-Length": "5"}}, nil)
+			}
 			xmlBody := `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>/ArcMD/Work/Notes.md</Key><Size>5</Size><ETag>"e1"</ETag><LastModified>2026-12-01T10:20:30Z</LastModified></Contents></ListBucketResult>`
 			return encodeTestFrame(hostReply{OK: true, Status: 200}, []byte(xmlBody))
 		})

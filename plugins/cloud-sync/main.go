@@ -58,15 +58,6 @@ func handleRequest(req pluginRequest) (pluginResponse, error) {
 				Status: "连接失败：" + lerr.Error(),
 			}, nil
 		}
-		// On WebDAV an empty root may return 404 from ListSpaces; verify auth on baseURL once.
-		if len(items) == 0 && backend.Name() == "WebDAV" {
-			if err := backend.Test(); err != nil {
-				return pluginResponse{
-					Toast:  "连接失败：" + err.Error(),
-					Status: "连接失败：" + err.Error(),
-				}, nil
-			}
-		}
 		msg := fmt.Sprintf("%s 连接成功。", backend.Name())
 		return pluginResponse{
 			Toast:  msg,
@@ -94,14 +85,17 @@ func handleRequest(req pluginRequest) (pluginResponse, error) {
 		}
 		onlySpaceIDs := strSliceFromAny(req.Args["spaceIds"])
 		rec, err := runSyncSpaces(cfg, trigger, onlySpaceIDs)
+		data := map[string]any{"syncedSpaceIds": rec.SyncedSpaceIDs}
 		summary := formatSyncSummary(rec)
 		if err != nil {
 			return pluginResponse{
+				Data:   data,
 				Toast:  "云端同步部分失败：" + err.Error(),
 				Status: "同步失败：" + err.Error(),
 			}, nil
 		}
 		return pluginResponse{
+			Data:   data,
 			Toast:  summary,
 			Status: summary,
 		}, nil

@@ -345,21 +345,17 @@ type httpBatchResult struct {
 	Err  error
 }
 
-func sdkDoHTTP(method, rawURL string, headers map[string]string, body []byte, allowInsecure bool) (httpResponse, error) {
-	return sdkDoHTTPEx(method, rawURL, headers, body, allowInsecure, false)
-}
-
-func sdkDoHTTPEx(method, rawURL string, headers map[string]string, body []byte, allowInsecure, noRedirect bool) (httpResponse, error) {
+func sdkDoHTTP(r httpBatchRequest) (httpResponse, error) {
 	rep, respBody, err := callHost(hostRequest{
 		Op:                "http.request",
-		Method:            method,
-		URL:               rawURL,
-		Headers:           headers,
-		AllowInsecureHTTP: allowInsecure,
-		NoRedirect:        noRedirect,
-	}, body)
+		Method:            r.Method,
+		URL:               r.URL,
+		Headers:           r.Headers,
+		AllowInsecureHTTP: r.AllowInsecureHTTP,
+		NoRedirect:        r.NoRedirect,
+	}, r.Body)
 	if err != nil {
-		return httpResponse{}, fmt.Errorf("%s %s: %w", method, rawURL, err)
+		return httpResponse{}, fmt.Errorf("%s %s: %w", r.Method, r.URL, err)
 	}
 	return httpResponse{
 		Status:  rep.Status,
@@ -373,7 +369,7 @@ func sdkDoHTTPBatch(reqs []httpBatchRequest) ([]httpBatchResult, error) {
 		return nil, nil
 	}
 	if len(reqs) == 1 {
-		resp, err := sdkDoHTTPEx(reqs[0].Method, reqs[0].URL, reqs[0].Headers, reqs[0].Body, reqs[0].AllowInsecureHTTP, reqs[0].NoRedirect)
+		resp, err := sdkDoHTTP(reqs[0])
 		return []httpBatchResult{{Resp: resp, Err: err}}, nil
 	}
 	frames := make([][]byte, len(reqs))
@@ -397,7 +393,7 @@ func sdkDoHTTPBatch(reqs []httpBatchRequest) ([]httpBatchResult, error) {
 		if errors.As(err, &he) && he.Code == "invalid_argument" && strings.Contains(he.Message, "unknown host operation") {
 			out := make([]httpBatchResult, len(reqs))
 			for i, r := range reqs {
-				resp, serr := sdkDoHTTPEx(r.Method, r.URL, r.Headers, r.Body, r.AllowInsecureHTTP, r.NoRedirect)
+				resp, serr := sdkDoHTTP(r)
 				out[i] = httpBatchResult{Resp: resp, Err: serr}
 			}
 			return out, nil

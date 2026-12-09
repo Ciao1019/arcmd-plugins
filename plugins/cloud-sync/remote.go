@@ -45,22 +45,33 @@ type RemoteBackend interface {
 	TargetID(prefix string) string
 	Test() error
 	ListSpaces() ([]string, error)
-	// PutSpacesIndex creates the index if etag is empty, or replaces the matching revision.
-	PutSpacesIndex(data []byte, etag string) error
+	// PutSpacesIndex creates the index if previous is nil, or replaces that revision.
+	PutSpacesIndex(data []byte, previous *indexRevision) error
 	List(prefix string) ([]RemoteObject, error)
 	Get(prefix, rel string) ([]byte, RemoteObject, error)
 	Put(prefix, rel string, data []byte) (RemoteObject, error)
 	Delete(prefix, rel string) error
 }
 
-func indexPutHeaders(etag string) map[string]string {
+type indexRevision struct {
+	etag        string
+	contentHash string
+}
+
+func (r *indexRevision) strongETag() bool {
+	return r != nil && r.etag != "" && !isWeakETag(r.etag)
+}
+
+func indexPutHeaders(previous *indexRevision) (map[string]string, error) {
 	headers := map[string]string{"Content-Type": mimeForPath(remoteSpacesIndexPath)}
-	if etag == "" {
+	if previous == nil {
 		headers["If-None-Match"] = "*"
+	} else if previous.strongETag() {
+		headers["If-Match"] = `"` + previous.etag + `"`
 	} else {
-		headers["If-Match"] = `"` + etag + `"`
+		return nil, errors.New("远端未提供空间索引的强 ETag，无法安全更新")
 	}
-	return headers
+	return headers, nil
 }
 
 func indexPutResult(resp httpResponse, err error) error {
@@ -108,9 +119,21 @@ func batchPut(backend RemoteBackend, prefix string, items []RemotePutItem) ([]Re
 
 func cleanETag(v string) string {
 	v = strings.TrimSpace(v)
-	v = strings.TrimPrefix(v, "W/")
-	v = strings.TrimPrefix(v, "w/")
+	if strings.HasPrefix(v, `W/"`) || strings.HasPrefix(v, `w/"`) {
+		return "W/" + v[2:]
+	}
 	return strings.Trim(v, `"`)
+}
+
+func isWeakETag(tag string) bool { return strings.HasPrefix(tag, `W/"`) }
+
+// File baselines compare the opaque value, including baselines written by
+// versions that discarded W/. Conditional index writes require a strong tag.
+func etagValue(tag string) string {
+	if isWeakETag(tag) {
+		return strings.Trim(tag[2:], `"`)
+	}
+	return tag
 }
 
 func mimeForPath(rel string) string {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -109,19 +110,12 @@ func (c *s3Client) ListSpaces() ([]string, error) {
 	}
 	seen := map[string]bool{}
 	var out []string
-	token := ""
-	for {
-		res, err := c.listOnce(rootPrefix, "/", token, 1000)
-		if err != nil {
-			return nil, err
-		}
+	err := c.listPages(rootPrefix, "/", func(res s3ListBucketResult) error {
 		for _, cp := range res.CommonPrefixes {
 			p := strings.TrimPrefix(cp.Prefix, "/")
-			if rootPrefix != "" {
-				if !strings.HasPrefix(p, rootPrefix) {
-					continue
-				}
-				p = strings.TrimPrefix(p, rootPrefix)
+			p, ok := strings.CutPrefix(p, rootPrefix)
+			if !ok {
+				return errors.New("S3 返回了请求前缀以外的空间")
 			}
 			name := strings.Trim(p, "/")
 			if name == "" || strings.Contains(name, "/") || strings.HasPrefix(name, ".") || name == "node_modules" {
@@ -132,10 +126,10 @@ func (c *s3Client) ListSpaces() ([]string, error) {
 				out = append(out, name)
 			}
 		}
-		if !res.IsTruncated || res.NextContinuationToken == "" {
-			break
-		}
-		token = res.NextContinuationToken
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	sort.Strings(out)
 	return out, nil
@@ -147,21 +141,22 @@ func (c *s3Client) List(prefix string) ([]RemoteObject, error) {
 		fullPrefix += "/"
 	}
 	var out []RemoteObject
-	token := ""
-	for {
-		res, err := c.listOnce(fullPrefix, "", token, 1000)
-		if err != nil {
-			return nil, err
-		}
+	err := c.listPages(fullPrefix, "", func(res s3ListBucketResult) error {
 		for _, obj := range res.Contents {
 			key := strings.TrimPrefix(obj.Key, "/")
-			if key == "" || strings.HasSuffix(key, "/") {
+			rel, ok := strings.CutPrefix(key, fullPrefix)
+			if !ok {
+				return errors.New("S3 返回了请求前缀以外的对象")
+			}
+			if rel == "" || strings.HasSuffix(rel, "/") {
 				continue
 			}
-			rel := strings.TrimPrefix(key, fullPrefix)
-			rel = strings.TrimPrefix(rel, "/")
-			if rel == "" {
-				continue
+			if key != obj.Key {
+				// Some gateways spell in-prefix keys as absolute paths. Confirm
+				// that the actual in-prefix object exists before accepting the alias.
+				if err := c.checkListedAlias(key, obj.ETag, obj.Size); err != nil {
+					return err
+				}
 			}
 			var modUnix int64
 			if t, err := time.Parse(time.RFC3339Nano, obj.LastModified); err == nil {
@@ -176,17 +171,65 @@ func (c *s3Client) List(prefix string) ([]RemoteObject, error) {
 				ModTimeUnix: modUnix,
 			})
 		}
-		if !res.IsTruncated || res.NextContinuationToken == "" {
-			break
-		}
-		token = res.NextContinuationToken
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
+func (c *s3Client) checkListedAlias(key, etag string, size int64) error {
+	resp, err := c.do(http.MethodHead, key, nil, nil, nil)
+	if err != nil {
+		return err
+	}
+	if resp.Status != http.StatusOK {
+		return fmt.Errorf("无法核对 S3 列表中的非标准对象路径 (HTTP %d)", resp.Status)
+	}
+	actualSize, err := strconv.ParseInt(headerIgnoreCase(resp.Headers, "Content-Length"), 10, 64)
+	if err != nil || actualSize != size || cleanETag(etag) == "" || cleanETag(headerIgnoreCase(resp.Headers, "ETag")) != cleanETag(etag) {
+		return errors.New("S3 列表中的非标准对象路径与请求前缀内的对象不一致")
+	}
+	return nil
+}
+
+// Deletions depend on an exhaustive listing. Never expose a partial result.
+const maxS3ListPages = 10000
+
+func (c *s3Client) listPages(prefix, delimiter string, visit func(s3ListBucketResult) error) error {
+	seen := map[string]bool{}
+	token := ""
+	for range maxS3ListPages {
+		page, err := c.listOnce(prefix, delimiter, token, 1000)
+		if err != nil {
+			return err
+		}
+		if !page.IsTruncated && page.NextContinuationToken != "" {
+			return errors.New("S3 列表不完整：末页仍包含分页标记")
+		}
+		if delimiter == "" && len(page.CommonPrefixes) != 0 {
+			return errors.New("S3 列表不完整：文件枚举返回了未展开的目录")
+		}
+		if err := visit(page); err != nil {
+			return err
+		}
+		if !page.IsTruncated {
+			return nil
+		}
+		token = page.NextContinuationToken
+		if strings.TrimSpace(token) == "" || seen[token] {
+			return errors.New("S3 列表不完整：缺失或重复的分页标记")
+		}
+		seen[token] = true
+	}
+	return fmt.Errorf("S3 列表超过 %d 页", maxS3ListPages)
+}
+
 type s3ListBucketResult struct {
-	IsTruncated           bool   `xml:"IsTruncated"`
-	NextContinuationToken string `xml:"NextContinuationToken"`
+	XMLName               xml.Name `xml:"ListBucketResult"`
+	IsTruncated           bool     `xml:"IsTruncated"`
+	NextContinuationToken string   `xml:"NextContinuationToken"`
 	Contents              []struct {
 		Key          string `xml:"Key"`
 		LastModified string `xml:"LastModified"`
@@ -281,8 +324,12 @@ func (c *s3Client) GetBatch(prefix string, rels []string) ([]RemoteGetResult, er
 	return out, nil
 }
 
-func (c *s3Client) PutSpacesIndex(data []byte, etag string) error {
-	return indexPutResult(c.do(http.MethodPut, joinSlash(c.prefix, remoteSpacesIndexPath), nil, indexPutHeaders(etag), data))
+func (c *s3Client) PutSpacesIndex(data []byte, previous *indexRevision) error {
+	headers, err := indexPutHeaders(previous)
+	if err != nil {
+		return err
+	}
+	return indexPutResult(c.do(http.MethodPut, joinSlash(c.prefix, remoteSpacesIndexPath), nil, headers, data))
 }
 
 func (c *s3Client) Put(prefix, rel string, data []byte) (RemoteObject, error) {
@@ -455,8 +502,7 @@ func (c *s3Client) prepareRequest(method, objectKey string, query map[string]str
 }
 
 func (c *s3Client) do(method, objectKey string, query map[string]string, extraHeaders map[string]string, body []byte) (httpResponse, error) {
-	req := c.prepareRequest(method, objectKey, query, extraHeaders, body)
-	return sdkDoHTTPEx(req.Method, req.URL, req.Headers, req.Body, req.AllowInsecureHTTP, req.NoRedirect)
+	return sdkDoHTTP(c.prepareRequest(method, objectKey, query, extraHeaders, body))
 }
 
 func buildCanonicalQuery(q map[string]string) string {
