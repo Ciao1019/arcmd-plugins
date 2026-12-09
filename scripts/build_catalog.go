@@ -113,7 +113,7 @@ func run(outDir, baseURL string) error {
 			return err
 		}
 		wasmOut := filepath.Join(tmpDir, "plugin.wasm")
-		cmd := exec.Command("go", "build", "-trimpath", "-ldflags=-s -w", "-o", wasmOut, ".")
+		cmd := exec.Command("go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", wasmOut, ".")
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
 		cmd.Stdout = os.Stdout

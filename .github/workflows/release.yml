@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24.x"
@@ -44,11 +46,22 @@ jobs:
               tmpdir=$(mktemp -d)
               gh release download "$tag" -p "$zipfile" -D "$tmpdir"
               existing_sha=$(sha256sum "$tmpdir/$zipfile" | awk '{print $1}')
-              rm -rf "$tmpdir"
               if [ "$existing_sha" != "$sha" ]; then
-                echo "::error::Plugin $id version $version changed without bumping version (existing=$existing_sha built=$sha)"
-                exit 1
+                # Historical archives can differ solely because Go stamped the
+                # repository revision. Compare both sources with today's builder
+                # before keeping the original release asset and its digest.
+                mkdir "$tmpdir/source"
+                git archive "refs/tags/$tag" | tar -x -C "$tmpdir/source"
+                (cd "$tmpdir/source" && go run "$GITHUB_WORKSPACE/scripts/build_catalog.go" -out "$tmpdir/rebuilt")
+                if ! cmp -s "$tmpdir/rebuilt/$zipfile" "dist/$zipfile"; then
+                  echo "::error::Plugin $id version $version changed without bumping version"
+                  exit 1
+                fi
+                jq --arg id "$id" --arg sha "$existing_sha" \
+                  '(.plugins[] | select(.id == $id) | .sha256) = $sha' dist/index.json > dist/index.tmp
+                mv dist/index.tmp dist/index.json
               fi
+              rm -rf "$tmpdir"
             else
               echo "Creating release $tag with $zipfile..."
               gh release create "$tag" "dist/$zipfile" \
