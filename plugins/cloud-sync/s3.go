@@ -98,8 +98,47 @@ func (c *s3Client) Test() error {
 	if testPrefix != "" {
 		testPrefix += "/"
 	}
-	_, err := c.listOnce(testPrefix, "", 1)
+	_, err := c.listOnce(testPrefix, "", "", 1)
 	return err
+}
+
+func (c *s3Client) ListSpaces() ([]string, error) {
+	rootPrefix := c.prefix
+	if rootPrefix != "" {
+		rootPrefix += "/"
+	}
+	seen := map[string]bool{}
+	var out []string
+	token := ""
+	for {
+		res, err := c.listOnce(rootPrefix, "/", token, 1000)
+		if err != nil {
+			return nil, err
+		}
+		for _, cp := range res.CommonPrefixes {
+			p := strings.TrimPrefix(cp.Prefix, "/")
+			if rootPrefix != "" {
+				if !strings.HasPrefix(p, rootPrefix) {
+					continue
+				}
+				p = strings.TrimPrefix(p, rootPrefix)
+			}
+			name := strings.Trim(p, "/")
+			if name == "" || strings.Contains(name, "/") || strings.HasPrefix(name, ".") || name == "node_modules" {
+				continue
+			}
+			if !seen[name] {
+				seen[name] = true
+				out = append(out, name)
+			}
+		}
+		if !res.IsTruncated || res.NextContinuationToken == "" {
+			break
+		}
+		token = res.NextContinuationToken
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 func (c *s3Client) List(prefix string) ([]RemoteObject, error) {
@@ -110,7 +149,7 @@ func (c *s3Client) List(prefix string) ([]RemoteObject, error) {
 	var out []RemoteObject
 	token := ""
 	for {
-		res, err := c.listOnce(fullPrefix, token, 1000)
+		res, err := c.listOnce(fullPrefix, "", token, 1000)
 		if err != nil {
 			return nil, err
 		}
@@ -154,15 +193,21 @@ type s3ListBucketResult struct {
 		ETag         string `xml:"ETag"`
 		Size         int64  `xml:"Size"`
 	} `xml:"Contents"`
+	CommonPrefixes []struct {
+		Prefix string `xml:"Prefix"`
+	} `xml:"CommonPrefixes"`
 }
 
-func (c *s3Client) listOnce(fullPrefix, continuationToken string, maxKeys int) (s3ListBucketResult, error) {
+func (c *s3Client) listOnce(fullPrefix, delimiter, continuationToken string, maxKeys int) (s3ListBucketResult, error) {
 	q := map[string]string{
 		"list-type": "2",
 		"max-keys":  fmt.Sprintf("%d", maxKeys),
 	}
 	if fullPrefix != "" {
 		q["prefix"] = fullPrefix
+	}
+	if delimiter != "" {
+		q["delimiter"] = delimiter
 	}
 	if continuationToken != "" {
 		q["continuation-token"] = continuationToken
@@ -187,6 +232,13 @@ func (c *s3Client) Get(prefix, rel string) ([]byte, RemoteObject, error) {
 	if err != nil {
 		return nil, RemoteObject{}, err
 	}
+	return parseS3GetResponse(rel, resp)
+}
+
+func parseS3GetResponse(rel string, resp httpResponse) ([]byte, RemoteObject, error) {
+	if resp.Status == http.StatusNotFound {
+		return nil, RemoteObject{}, fmt.Errorf("%w: %v", errRemoteNotFound, parseS3Error(resp.Status, resp.Body, resp.Headers))
+	}
 	if resp.Status >= 300 {
 		return nil, RemoteObject{}, parseS3Error(resp.Status, resp.Body, resp.Headers)
 	}
@@ -204,6 +256,31 @@ func (c *s3Client) Get(prefix, rel string) ([]byte, RemoteObject, error) {
 	}, nil
 }
 
+func (c *s3Client) GetBatch(prefix string, rels []string) ([]RemoteGetResult, error) {
+	if len(rels) == 0 {
+		return nil, nil
+	}
+	reqs := make([]httpBatchRequest, len(rels))
+	for i, rel := range rels {
+		key := joinSlash(c.prefix, prefix, rel)
+		reqs[i] = c.prepareRequest(http.MethodGet, key, nil, nil, nil)
+	}
+	resps, err := sdkDoHTTPBatch(reqs)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]RemoteGetResult, len(rels))
+	for i, r := range resps {
+		if r.Err != nil {
+			out[i] = RemoteGetResult{Err: r.Err}
+			continue
+		}
+		data, meta, perr := parseS3GetResponse(rels[i], r.Resp)
+		out[i] = RemoteGetResult{Data: data, Meta: meta, Err: perr}
+	}
+	return out, nil
+}
+
 func (c *s3Client) Put(prefix, rel string, data []byte) (RemoteObject, error) {
 	key := joinSlash(c.prefix, prefix, rel)
 	headers := map[string]string{
@@ -213,6 +290,10 @@ func (c *s3Client) Put(prefix, rel string, data []byte) (RemoteObject, error) {
 	if err != nil {
 		return RemoteObject{}, err
 	}
+	return c.parseS3PutResponse(key, rel, int64(len(data)), resp)
+}
+
+func (c *s3Client) parseS3PutResponse(key, rel string, size int64, resp httpResponse) (RemoteObject, error) {
 	if resp.Status >= 300 {
 		return RemoteObject{}, parseS3Error(resp.Status, resp.Body, resp.Headers)
 	}
@@ -240,10 +321,39 @@ func (c *s3Client) Put(prefix, rel string, data []byte) (RemoteObject, error) {
 	}
 	return RemoteObject{
 		Path:        rel,
-		Size:        int64(len(data)),
+		Size:        size,
 		ETag:        etag,
 		ModTimeUnix: modUnix,
 	}, nil
+}
+
+func (c *s3Client) PutBatch(prefix string, items []RemotePutItem) ([]RemotePutResult, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	reqs := make([]httpBatchRequest, len(items))
+	keys := make([]string, len(items))
+	for i, it := range items {
+		key := joinSlash(c.prefix, prefix, it.Rel)
+		keys[i] = key
+		reqs[i] = c.prepareRequest(http.MethodPut, key, nil, map[string]string{
+			"Content-Type": mimeForPath(it.Rel),
+		}, it.Data)
+	}
+	resps, err := sdkDoHTTPBatch(reqs)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]RemotePutResult, len(items))
+	for i, r := range resps {
+		if r.Err != nil {
+			out[i] = RemotePutResult{Err: r.Err}
+			continue
+		}
+		meta, perr := c.parseS3PutResponse(keys[i], items[i].Rel, int64(len(items[i].Data)), r.Resp)
+		out[i] = RemotePutResult{Meta: meta, Err: perr}
+	}
+	return out, nil
 }
 
 func (c *s3Client) Delete(prefix, rel string) error {
@@ -261,7 +371,7 @@ func (c *s3Client) Delete(prefix, rel string) error {
 	return nil
 }
 
-func (c *s3Client) do(method, objectKey string, query map[string]string, extraHeaders map[string]string, body []byte) (httpResponse, error) {
+func (c *s3Client) prepareRequest(method, objectKey string, query map[string]string, extraHeaders map[string]string, body []byte) httpBatchRequest {
 	basePath := strings.TrimRight(c.endpoint.Path, "/")
 	if basePath != "" {
 		basePath = awsURIEncode(basePath, false)
@@ -330,7 +440,19 @@ func (c *s3Client) do(method, objectKey string, query map[string]string, extraHe
 		c.accessKey, scope, signedHeaders, signature,
 	)
 
-	return sdkDoHTTPEx(method, wireURL, headers, body, c.allowInsecure, true)
+	return httpBatchRequest{
+		Method:            method,
+		URL:               wireURL,
+		Headers:           headers,
+		Body:              body,
+		AllowInsecureHTTP: c.allowInsecure,
+		NoRedirect:        true,
+	}
+}
+
+func (c *s3Client) do(method, objectKey string, query map[string]string, extraHeaders map[string]string, body []byte) (httpResponse, error) {
+	req := c.prepareRequest(method, objectKey, query, extraHeaders, body)
+	return sdkDoHTTPEx(req.Method, req.URL, req.Headers, req.Body, req.AllowInsecureHTTP, req.NoRedirect)
 }
 
 func buildCanonicalQuery(q map[string]string) string {

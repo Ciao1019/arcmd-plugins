@@ -1,7 +1,7 @@
 {
   "id": "dev.arcmd.cloud-sync",
   "name": "云端同步",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "通过 S3（兼容 R2 / OSS / COS / MinIO）或 WebDAV（坚果云 / Nextcloud / Alist）双向增量同步空间文档与附件。",
   "author": "ArcMD",
   "homepage": "https://github.com/Ciao1019/arcmd-plugins",
@@ -33,6 +33,11 @@
       {
         "id": "sync-status",
         "title": "云端同步：查看同步记录"
+      },
+      {
+        "id": "list-remote-spaces",
+        "title": "云端同步：列出远端空间",
+        "hidden": true
       }
     ],
     "panels": [
@@ -223,7 +228,7 @@
       {
         "id": "spaces",
         "title": "选择要同步的空间",
-        "description": "每个勾选的空间会同步到远端前缀下各自名称的目录，跳过本地版本历史快照。",
+        "description": "勾选要同步的本机空间，或从云端拉取新空间到本地。每个空间同步到远端对应目录，跳过本地版本历史快照。",
         "group": "同步空间",
         "type": "spaces"
       },

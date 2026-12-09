@@ -51,16 +51,40 @@ func handleRequest(req pluginRequest) (pluginResponse, error) {
 				Status: "连接失败：" + err.Error(),
 			}, nil
 		}
-		if err := backend.Test(); err != nil {
+		items, lerr := listRemoteSpaces(backend)
+		if lerr != nil {
 			return pluginResponse{
-				Toast:  "连接失败：" + err.Error(),
-				Status: "连接失败：" + err.Error(),
+				Toast:  "连接失败：" + lerr.Error(),
+				Status: "连接失败：" + lerr.Error(),
 			}, nil
+		}
+		// On WebDAV an empty root may return 404 from ListSpaces; verify auth on baseURL once.
+		if len(items) == 0 && backend.Name() == "WebDAV" {
+			if err := backend.Test(); err != nil {
+				return pluginResponse{
+					Toast:  "连接失败：" + err.Error(),
+					Status: "连接失败：" + err.Error(),
+				}, nil
+			}
 		}
 		msg := fmt.Sprintf("%s 连接成功。", backend.Name())
 		return pluginResponse{
 			Toast:  msg,
 			Status: msg,
+			Data:   map[string]any{"remoteSpaces": items},
+		}, nil
+
+	case req.Command == "list-remote-spaces":
+		backend, err := backendFromConfig(cfg)
+		if err != nil {
+			return pluginResponse{}, err
+		}
+		items, err := listRemoteSpaces(backend)
+		if err != nil {
+			return pluginResponse{}, err
+		}
+		return pluginResponse{
+			Data: map[string]any{"remoteSpaces": items},
 		}, nil
 
 	case req.Command == "sync-now":
@@ -68,7 +92,8 @@ func handleRequest(req pluginRequest) (pluginResponse, error) {
 		if trigger == "" {
 			trigger = "manual"
 		}
-		rec, err := runSync(cfg, trigger)
+		onlySpaceIDs := strSliceFromAny(req.Args["spaceIds"])
+		rec, err := runSyncSpaces(cfg, trigger, onlySpaceIDs)
 		summary := formatSyncSummary(rec)
 		if err != nil {
 			return pluginResponse{

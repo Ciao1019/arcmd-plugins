@@ -106,6 +106,22 @@ func (e *mockHostEnv) dispatch(req hostRequest, body []byte) (hostReply, []byte)
 	case "state.set":
 		e.state[req.Key] = append([]byte(nil), body...)
 		return hostReply{OK: true}, nil
+	case "state.set_batch":
+		items, err := decodeBatchBytes(body)
+		if err != nil {
+			return hostReply{OK: false, Code: "invalid_argument", Error: err.Error()}, nil
+		}
+		for _, item := range items {
+			var entry struct {
+				Key string `json:"key"`
+			}
+			val, err := decodeFrameBytes(item, &entry)
+			if err != nil {
+				return hostReply{OK: false, Code: "invalid_argument", Error: err.Error()}, nil
+			}
+			e.state[entry.Key] = append([]byte(nil), val...)
+		}
+		return hostReply{OK: true}, nil
 	case "state.delete":
 		delete(e.state, req.Key)
 		return hostReply{OK: true, Deleted: true}, nil
@@ -223,6 +239,36 @@ func (e *mockHostEnv) dispatch(req hostRequest, body []byte) (hostReply, []byte)
 			return rep, rbody
 		}
 		return hostReply{OK: false, Code: "internal", Error: "no httpFn"}, nil
+	case "http.batch":
+		if e.httpFn == nil {
+			return hostReply{OK: false, Code: "internal", Error: "no httpFn"}, nil
+		}
+		items, err := decodeBatchBytes(body)
+		if err != nil {
+			return hostReply{OK: false, Code: "invalid_argument", Error: err.Error()}, nil
+		}
+		results := make([][]byte, len(items))
+		httpFn := e.httpFn
+		e.mu.Unlock()
+		for i, raw := range items {
+			var sub hostRequest
+			sbody, derr := decodeFrameBytes(raw, &sub)
+			if derr != nil {
+				f, _ := encodeFrameBytes(hostReply{OK: false, Code: "invalid_argument", Error: derr.Error()}, nil)
+				results[i] = f
+				continue
+			}
+			rep, rbody, herr := httpFn(sub, sbody)
+			if herr != nil {
+				f, _ := encodeFrameBytes(hostReply{OK: false, Code: "network_error", Error: herr.Error()}, nil)
+				results[i] = f
+				continue
+			}
+			f, _ := encodeFrameBytes(rep, rbody)
+			results[i] = f
+		}
+		e.mu.Lock()
+		return hostReply{OK: true}, encodeBatchBytes(results)
 	default:
 		return hostReply{OK: false, Code: "invalid_argument", Error: "unknown op"}, nil
 	}
@@ -257,6 +303,29 @@ func (b *memBackend) TargetID(prefix string) string {
 }
 func (b *memBackend) Test() error { return nil }
 
+func (b *memBackend) ListSpaces() ([]string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	seen := map[string]bool{}
+	var out []string
+	for k := range b.objects {
+		k = strings.TrimPrefix(k, "/")
+		i := strings.IndexByte(k, '/')
+		if i <= 0 {
+			continue
+		}
+		top := k[:i]
+		if strings.HasPrefix(top, ".") || top == "node_modules" {
+			continue
+		}
+		if !seen[top] {
+			seen[top] = true
+			out = append(out, top)
+		}
+	}
+	return out, nil
+}
+
 func (b *memBackend) List(prefix string) ([]RemoteObject, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -289,7 +358,7 @@ func (b *memBackend) Get(prefix, rel string) ([]byte, RemoteObject, error) {
 	k := joinSlash(prefix, rel)
 	obj, ok := b.objects[k]
 	if !ok {
-		return nil, RemoteObject{}, errors.New("404 not found")
+		return nil, RemoteObject{}, fmt.Errorf("%w: %s", errRemoteNotFound, k)
 	}
 	return append([]byte(nil), obj.data...), RemoteObject{
 		Path:        rel,
@@ -742,4 +811,269 @@ func TestS3ProtocolTestPrefixNoRedirectHeadModTimeAndNormalization(t *testing.T)
 	})
 
 	var _ = json.Marshal
+}
+
+func TestS3AndWebDAVListSpaces(t *testing.T) {
+	t.Run("S3 ListSpaces uses delimiter and skips hidden prefixes", func(t *testing.T) {
+		var gotDelimiter, gotPrefix string
+		setNativeHostBridge(func(reqFrame []byte) ([]byte, error) {
+			var req hostRequest
+			if _, err := decodeTestFrame(reqFrame, &req); err != nil {
+				return nil, err
+			}
+			gotDelimiter = req.URL
+			gotPrefix = req.URL
+			xmlBody := `<ListBucketResult>
+				<IsTruncated>false</IsTruncated>
+				<CommonPrefixes><Prefix>ArcMD/.arcmd-sync/</Prefix></CommonPrefixes>
+				<CommonPrefixes><Prefix>ArcMD/Work/</Prefix></CommonPrefixes>
+				<CommonPrefixes><Prefix>ArcMD/学习/</Prefix></CommonPrefixes>
+			</ListBucketResult>`
+			return encodeTestFrame(hostReply{OK: true, Status: 200}, []byte(xmlBody))
+		})
+		defer setNativeHostBridge(nil)
+
+		c, err := newS3Client("https://127.0.0.1:9000", "us-east-1", "my-notes", "AKIA", "SECRET", "ArcMD", true, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.ListSpaces()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(gotDelimiter, "delimiter=%2F") || !strings.Contains(gotPrefix, "prefix=ArcMD%2F") {
+			t.Fatalf("unexpected query URL: %s", gotURLOrEmpty(gotDelimiter))
+		}
+		if len(got) != 2 || got[0] != "Work" || got[1] != "学习" {
+			t.Fatalf("unexpected S3 spaces: %+v", got)
+		}
+	})
+
+	t.Run("WebDAV ListSpaces parses Depth 1 collections and ignores 404 root", func(t *testing.T) {
+		setNativeHostBridge(func(reqFrame []byte) ([]byte, error) {
+			xmlBody := `<?xml version="1.0" encoding="utf-8"?>
+			<D:multistatus xmlns:D="DAV:">
+				<D:response><D:href>/dav/ArcMD/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+				<D:response><D:href>/dav/ArcMD/.arcmd-sync/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+				<D:response><D:href>/dav/ArcMD/Work/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+				<D:response><D:href>/dav/ArcMD/stray.txt</D:href><D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+				<D:response><D:href>/dav/ArcMD/Personal/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+			</D:multistatus>`
+			return encodeTestFrame(hostReply{OK: true, Status: 207}, []byte(xmlBody))
+		})
+		defer setNativeHostBridge(nil)
+
+		c, err := newWebDAVClient("https://dav.jianguoyun.com/dav/", "u", "p", "ArcMD", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.ListSpaces()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 || got[0] != "Personal" || got[1] != "Work" {
+			t.Fatalf("unexpected WebDAV spaces: %+v", got)
+		}
+	})
+}
+
+func gotURLOrEmpty(s string) string { return s }
+
+func TestRemoteSpaceIndexBindingsAndFilteredSync(t *testing.T) {
+	backend := newMemBackend("mem://bucket/ArcMD")
+	// Legacy space without metadata + rich space published by Device A.
+	_, _ = backend.Put("Legacy", "Old.md", []byte("# Legacy\n"))
+
+	envA := newMockHostEnv()
+	envA.spaces = []spaceInfo{
+		{
+			ID:            "devA-work",
+			Name:          "工作",
+			Icon:          "💼",
+			Color:         "#4F86F7",
+			Theme:         &spaceThemeInfo{Colors: []string{"#4F86F7"}, Intensity: 0.8, Appearance: "dark"},
+			AssetsDirName: "media",
+		},
+		{ID: "devA-other", Name: "日常"},
+	}
+	envA.setFile("devA-work", "Roadmap.md", []byte("# Roadmap\n"), 0, false)
+	envA.setFile("devA-other", "Daily.md", []byte("# Daily\n"), 0, false)
+	envA.attach(t)
+
+	prefixesA := map[string]string{"devA-work": "工作", "devA-other": "日常"}
+	if _, err := syncOneSpace(backend, envA.spaces[0], prefixesA["devA-work"]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncOneSpace(backend, envA.spaces[1], prefixesA["devA-other"]); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishRemoteSpacesIndex(backend, envA.spaces, prefixesA, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Device B discovers all 3 remote spaces (including legacy folder without metadata).
+	listed, err := listRemoteSpaces(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 3 {
+		t.Fatalf("expected 3 remote spaces, got %+v", listed)
+	}
+	var workEntry, legacyEntry remoteSpaceEntry
+	for _, it := range listed {
+		switch it.Folder {
+		case "工作":
+			workEntry = it
+		case "Legacy":
+			legacyEntry = it
+		}
+	}
+	if !workEntry.HasMeta || workEntry.Icon != "💼" || workEntry.Theme == nil || workEntry.Theme.Appearance != "dark" || workEntry.AssetsDirName != "media" {
+		t.Fatalf("missing rich metadata on Work entry: %+v", workEntry)
+	}
+	if legacyEntry.HasMeta || legacyEntry.Name != "Legacy" {
+		t.Fatalf("unexpected legacy entry: %+v", legacyEntry)
+	}
+
+	// Device B binds local space named "My Work" to remote folder "工作" and syncs only that space.
+	envB := newMockHostEnv()
+	envB.spaces = []spaceInfo{
+		{ID: "devB-work", Name: "My Work", Icon: "💼", AssetsDirName: "media"},
+		{ID: "devB-personal", Name: "Personal"},
+	}
+	envB.setFile("devB-personal", "LocalOnly.md", []byte("# Local\n"), 0, false)
+	envB.attach(t)
+
+	prefixesB := spacePrefixesWithBindings(envB.spaces, map[string]spaceBinding{
+		"devB-work": {RemoteFolder: "工作", RemoteID: workEntry.RemoteID},
+	})
+	if prefixesB["devB-work"] != "工作" {
+		t.Fatalf("explicit binding not respected: %+v", prefixesB)
+	}
+	st, err := syncOneSpace(backend, envB.spaces[0], prefixesB["devB-work"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Downloaded != 1 {
+		t.Fatalf("expected 1 downloaded file, got %+v", st)
+	}
+	if data, ok := envB.getFile("devB-work", "Roadmap.md"); !ok || string(data) != "# Roadmap\n" {
+		t.Fatalf("downloaded file mismatch: ok=%v data=%q", ok, data)
+	}
+	// Device B's Personal space was not synced -> LocalOnly.md should not be on remote.
+	if _, _, err := backend.Get("Personal", "LocalOnly.md"); !errors.Is(err, errRemoteNotFound) {
+		t.Fatalf("unexpected Personal upload: err=%v", err)
+	}
+}
+
+type batchCountingBackend struct {
+	*memBackend
+	getBatchCalls int
+	putBatchCalls int
+}
+
+func (b *batchCountingBackend) GetBatch(prefix string, rels []string) ([]RemoteGetResult, error) {
+	b.getBatchCalls++
+	out := make([]RemoteGetResult, len(rels))
+	for i, rel := range rels {
+		data, meta, err := b.Get(prefix, rel)
+		out[i] = RemoteGetResult{Data: data, Meta: meta, Err: err}
+	}
+	return out, nil
+}
+
+func (b *batchCountingBackend) PutBatch(prefix string, items []RemotePutItem) ([]RemotePutResult, error) {
+	b.putBatchCalls++
+	out := make([]RemotePutResult, len(items))
+	for i, it := range items {
+		meta, err := b.Put(prefix, it.Rel, it.Data)
+		out[i] = RemotePutResult{Meta: meta, Err: err}
+	}
+	return out, nil
+}
+
+func TestBatchSyncDownloadsUploadsAndStateFlush(t *testing.T) {
+	mem := newMemBackend("mem://bucket/ArcMD")
+	backend := &batchCountingBackend{memBackend: mem}
+
+	envA := newMockHostEnv()
+	envA.spaces = []spaceInfo{{ID: "spA", Name: "Notes"}}
+	for i := 0; i < 6; i++ {
+		envA.setFile("spA", fmt.Sprintf("Doc-%02d.md", i), []byte(fmt.Sprintf("# Doc %d\n", i)), 0, false)
+	}
+	envA.attach(t)
+
+	stUp, err := syncOneSpace(backend, envA.spaces[0], "Notes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stUp.Uploaded != 6 || backend.putBatchCalls == 0 {
+		t.Fatalf("expected batched upload of 6 files, stats=%+v putBatchCalls=%d", stUp, backend.putBatchCalls)
+	}
+
+	// Verify base snapshots were persisted into state.
+	for i := 0; i < 6; i++ {
+		rel := fmt.Sprintf("Doc-%02d.md", i)
+		if got := loadBaseSnapshot("spA", rel); got != fmt.Sprintf("# Doc %d\n", i) {
+			t.Fatalf("missing flushed base snapshot for %s: %q", rel, got)
+		}
+	}
+
+	// Device B downloads all 6 files via GetBatch.
+	envB := newMockHostEnv()
+	envB.spaces = []spaceInfo{{ID: "spB", Name: "Notes"}}
+	envB.attach(t)
+
+	stDown, err := syncOneSpace(backend, envB.spaces[0], "Notes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stDown.Downloaded != 6 || backend.getBatchCalls == 0 {
+		t.Fatalf("expected batched download of 6 files, stats=%+v getBatchCalls=%d", stDown, backend.getBatchCalls)
+	}
+	for i := 0; i < 6; i++ {
+		rel := fmt.Sprintf("Doc-%02d.md", i)
+		if data, ok := envB.getFile("spB", rel); !ok || string(data) != fmt.Sprintf("# Doc %d\n", i) {
+			t.Fatalf("downloaded %s mismatch: ok=%v data=%q", rel, ok, data)
+		}
+	}
+}
+
+func TestSDKBatchFallbackOnOlderHost(t *testing.T) {
+	env := newMockHostEnv()
+	// Simulate older ArcMD host that returns unknown host operation for http.batch / state.set_batch.
+	setNativeHostBridge(func(frame []byte) ([]byte, error) {
+		var req hostRequest
+		body, err := decodeTestFrame(frame, &req)
+		if err != nil {
+			return nil, err
+		}
+		if req.Op == "http.batch" || req.Op == "state.set_batch" {
+			return encodeTestFrame(hostReply{
+				OK:    false,
+				Code:  "invalid_argument",
+				Error: "unknown host operation",
+			}, nil)
+		}
+		if req.Op == "http.request" {
+			return encodeTestFrame(hostReply{OK: true, Status: 200}, []byte("ok:"+req.URL))
+		}
+		rep, rbody := env.dispatch(req, body)
+		return encodeTestFrame(rep, rbody)
+	})
+	defer setNativeHostBridge(nil)
+
+	if err := sdkSetStateBatch(map[string][]byte{"a.txt": []byte("1"), "b.txt": []byte("2")}); err != nil {
+		t.Fatalf("sdkSetStateBatch fallback failed: %v", err)
+	}
+	if string(env.state["a.txt"]) != "1" || string(env.state["b.txt"]) != "2" {
+		t.Fatalf("state fallback values mismatch: %+v", env.state)
+	}
+	resps, err := sdkDoHTTPBatch([]httpBatchRequest{
+		{Method: "GET", URL: "https://example.com/1"},
+		{Method: "GET", URL: "https://example.com/2"},
+	})
+	if err != nil || len(resps) != 2 || string(resps[0].Resp.Body) != "ok:https://example.com/1" || string(resps[1].Resp.Body) != "ok:https://example.com/2" {
+		t.Fatalf("sdkDoHTTPBatch fallback failed: resps=%+v err=%v", resps, err)
+	}
 }
