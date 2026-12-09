@@ -9,12 +9,19 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: plugin-catalog-release
+  cancel-in-progress: false
+
 jobs:
   release:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
+          # Queued runs and reruns publish the current catalog after acquiring the lock.
+          ref: main
           fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
@@ -39,6 +46,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          release_commit=$(git rev-parse HEAD)
           while IFS=$'\t' read -r id version tag zipfile sha; do
             [ -n "$id" ] || continue
             if gh release view "$tag" >/dev/null 2>&1; then
@@ -65,6 +73,7 @@ jobs:
             else
               echo "Creating release $tag with $zipfile..."
               gh release create "$tag" "dist/$zipfile" \
+                --target "$release_commit" \
                 --title "$id v$version" \
                 --notes "Official ArcMD plugin release: $id v$version (sha256: \`$sha\`)" \
                 --latest=false
@@ -73,6 +82,7 @@ jobs:
 
           if ! gh release view catalog >/dev/null 2>&1; then
             gh release create catalog \
+              --target "$release_commit" \
               --title "Plugin Catalog" \
               --notes "Rolling ArcMD plugin marketplace catalog index." \
               --latest=false

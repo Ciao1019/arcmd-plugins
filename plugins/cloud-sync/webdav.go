@@ -32,7 +32,7 @@ func newWebDAVClient(rawURL, username, password, root string, allowInsecure bool
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
 		return nil, fmt.Errorf("无效的 WebDAV 地址: %q", rawURL)
 	}
-	u.Path = strings.TrimRight(u.Path, "/")
+	u.Path = strings.TrimRight(path.Clean("/"+u.Path), "/")
 	u.RawPath = ""
 	u.RawQuery = ""
 	u.Fragment = ""
@@ -44,7 +44,7 @@ func newWebDAVClient(rawURL, username, password, root string, allowInsecure bool
 	return &webdavClient{
 		baseURL:       u,
 		authHeader:    auth,
-		root:          strings.Trim(root, "/"),
+		root:          strings.Trim(path.Clean("/"+root), "/"),
 		allowInsecure: allowInsecure,
 		knownDirs:     map[string]bool{},
 		now:           time.Now,
@@ -62,15 +62,22 @@ func (c *webdavClient) TargetID(prefix string) string {
 	)
 }
 
-func (c *webdavClient) headers(extra map[string]string) map[string]string {
-	out := make(map[string]string, len(extra)+1)
+func (c *webdavClient) request(method, target string, headers map[string]string, body []byte) httpBatchRequest {
+	out := make(map[string]string, len(headers)+2)
 	if c.authHeader != "" {
 		out["Authorization"] = c.authHeader
 	}
-	for k, v := range extra {
+	if method == http.MethodGet {
+		out["Accept-Encoding"] = "identity"
+	}
+	for k, v := range headers {
 		out[k] = v
 	}
-	return out
+	return httpBatchRequest{Method: method, URL: target, Headers: out, Body: body, AllowInsecureHTTP: c.allowInsecure, NoRedirect: true}
+}
+
+func (c *webdavClient) do(method, target string, headers map[string]string, body []byte) (httpResponse, error) {
+	return sdkDoHTTP(c.request(method, target, headers, body))
 }
 
 func (c *webdavClient) urlFor(parts ...string) string {
@@ -113,23 +120,28 @@ func (c *webdavClient) Test() error {
 	if !strings.HasSuffix(target, "/") {
 		target += "/"
 	}
-	resp, err := sdkDoHTTP("PROPFIND", target, c.headers(map[string]string{
+	resp, err := c.do("PROPFIND", target, map[string]string{
 		"Depth":        "0",
 		"Content-Type": "application/xml; charset=utf-8",
-	}), []byte(propfindBody), c.allowInsecure)
+	}, []byte(propfindBody))
 	if err != nil {
 		return err
 	}
 	if resp.Status == http.StatusUnauthorized || resp.Status == http.StatusForbidden {
 		return fmt.Errorf("WebDAV 认证失败 (%d)，请检查用户名与应用密码", resp.Status)
 	}
-	if resp.Status >= 400 {
+	if resp.Status != http.StatusMultiStatus && resp.Status != http.StatusOK {
 		return fmt.Errorf("WebDAV 连接失败 (HTTP %d)", resp.Status)
+	}
+	var ms davMultistatus
+	if err := xml.Unmarshal(resp.Body, &ms); err != nil {
+		return fmt.Errorf("解析 WebDAV 连接响应失败: %w", err)
 	}
 	return nil
 }
 
 type davMultistatus struct {
+	XMLName   xml.Name      `xml:"multistatus"`
 	Responses []davResponse `xml:"response"`
 }
 
@@ -163,15 +175,16 @@ func (c *webdavClient) ListSpaces() ([]string, error) {
 	if !strings.HasSuffix(reqURL, "/") {
 		reqURL += "/"
 	}
-	resp, err := sdkDoHTTP("PROPFIND", reqURL, c.headers(map[string]string{
+	resp, err := c.do("PROPFIND", reqURL, map[string]string{
 		"Depth":        "1",
 		"Content-Type": "application/xml; charset=utf-8",
-	}), []byte(propfindBody), c.allowInsecure)
+	}, []byte(propfindBody))
 	if err != nil {
 		return nil, err
 	}
 	if resp.Status == http.StatusNotFound {
-		return nil, nil
+		// A new sync root may be absent; the configured DAV endpoint must exist.
+		return nil, c.Test()
 	}
 	if resp.Status == http.StatusUnauthorized || resp.Status == http.StatusForbidden {
 		return nil, fmt.Errorf("WebDAV 认证或权限失败 (HTTP %d)", resp.Status)
@@ -203,6 +216,11 @@ func (c *webdavClient) ListSpaces() ([]string, error) {
 	return out, nil
 }
 
+const (
+	maxDAVDepth = 128
+	maxDAVDirs  = 10000
+)
+
 func (c *webdavClient) List(prefix string) ([]RemoteObject, error) {
 	spaceBaseRel := joinSlash(c.root, prefix)
 	spaceDecodedPrefix := strings.TrimRight(c.baseURL.Path, "/")
@@ -223,16 +241,16 @@ func (c *webdavClient) List(prefix string) ([]RemoteObject, error) {
 		if !strings.HasSuffix(reqURL, "/") {
 			reqURL += "/"
 		}
-		resp, err := sdkDoHTTP("PROPFIND", reqURL, c.headers(map[string]string{
+		resp, err := c.do("PROPFIND", reqURL, map[string]string{
 			"Depth":        "1",
 			"Content-Type": "application/xml; charset=utf-8",
-		}), []byte(propfindBody), c.allowInsecure)
+		}, []byte(propfindBody))
 		if err != nil {
 			return nil, err
 		}
 		if resp.Status == http.StatusNotFound {
 			if dirRel == "" {
-				return nil, nil // Space directory not created on remote yet.
+				return nil, c.Test() // Space directory may not have been created yet.
 			}
 			continue
 		}
@@ -264,6 +282,9 @@ func (c *webdavClient) List(prefix string) ([]RemoteObject, error) {
 			}
 			if prop.ResourceType.Collection != nil {
 				if shouldDescendRemoteDir(rel) && !seenDirs[rel] {
+					if strings.Count(rel, "/")+1 > maxDAVDepth || len(seenDirs) >= maxDAVDirs {
+						return nil, errors.New("WebDAV 目录层数或目录数量超过上限，无法获取完整列表")
+					}
 					seenDirs[rel] = true
 					queue = append(queue, rel)
 				}
@@ -374,10 +395,10 @@ func (c *webdavClient) ensureDir(prefix, relDir string) error {
 		if !strings.HasSuffix(dirURL, "/") {
 			dirURL += "/"
 		}
-		resp, err := sdkDoHTTP("PROPFIND", dirURL, c.headers(map[string]string{
+		resp, err := c.do("PROPFIND", dirURL, map[string]string{
 			"Depth":        "0",
 			"Content-Type": "application/xml; charset=utf-8",
-		}), []byte(propfindBody), c.allowInsecure)
+		}, []byte(propfindBody))
 		if err != nil {
 			return err
 		}
@@ -388,11 +409,11 @@ func (c *webdavClient) ensureDir(prefix, relDir string) error {
 		if resp.Status != http.StatusNotFound {
 			return fmt.Errorf("检查 WebDAV 目录 %s 失败 (HTTP %d)", cur, resp.Status)
 		}
-		mkResp, err := sdkDoHTTP("MKCOL", dirURL, c.headers(nil), nil, c.allowInsecure)
+		mkResp, err := c.do("MKCOL", dirURL, nil, nil)
 		if err != nil {
 			return err
 		}
-		if mkResp.Status >= 400 && mkResp.Status != http.StatusMethodNotAllowed {
+		if (mkResp.Status < 200 || mkResp.Status >= 300) && mkResp.Status != http.StatusMethodNotAllowed {
 			return fmt.Errorf("创建 WebDAV 目录 %s 失败 (HTTP %d)", cur, mkResp.Status)
 		}
 		c.knownDirs[cur] = true
@@ -401,7 +422,7 @@ func (c *webdavClient) ensureDir(prefix, relDir string) error {
 }
 
 func (c *webdavClient) Get(prefix, rel string) ([]byte, RemoteObject, error) {
-	resp, err := sdkDoHTTP(http.MethodGet, c.urlFor(c.root, prefix, rel), c.headers(nil), nil, c.allowInsecure)
+	resp, err := c.do(http.MethodGet, c.urlFor(c.root, prefix, rel), nil, nil)
 	if err != nil {
 		return nil, RemoteObject{}, err
 	}
@@ -412,8 +433,11 @@ func parseDAVGetResponse(rel string, resp httpResponse) ([]byte, RemoteObject, e
 	if resp.Status == http.StatusNotFound {
 		return nil, RemoteObject{}, fmt.Errorf("%w: WebDAV 下载 %s 失败 (HTTP %d)", errRemoteNotFound, rel, resp.Status)
 	}
-	if resp.Status >= 400 {
+	if resp.Status != http.StatusOK {
 		return nil, RemoteObject{}, fmt.Errorf("WebDAV 下载 %s 失败 (HTTP %d)", rel, resp.Status)
+	}
+	if enc := strings.TrimSpace(headerIgnoreCase(resp.Headers, "Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
+		return nil, RemoteObject{}, fmt.Errorf("WebDAV 下载 %s 返回了未请求的内容编码 %q", rel, enc)
 	}
 	var modUnix int64
 	if lm := headerIgnoreCase(resp.Headers, "Last-Modified"); lm != "" {
@@ -435,12 +459,7 @@ func (c *webdavClient) GetBatch(prefix string, rels []string) ([]RemoteGetResult
 	}
 	reqs := make([]httpBatchRequest, len(rels))
 	for i, rel := range rels {
-		reqs[i] = httpBatchRequest{
-			Method:            http.MethodGet,
-			URL:               c.urlFor(c.root, prefix, rel),
-			Headers:           c.headers(nil),
-			AllowInsecureHTTP: c.allowInsecure,
-		}
+		reqs[i] = c.request(http.MethodGet, c.urlFor(c.root, prefix, rel), nil, nil)
 	}
 	resps, err := sdkDoHTTPBatch(reqs)
 	if err != nil {
@@ -458,12 +477,85 @@ func (c *webdavClient) GetBatch(prefix string, rels []string) ([]RemoteGetResult
 	return out, nil
 }
 
-func (c *webdavClient) PutSpacesIndex(data []byte, etag string) error {
+func (c *webdavClient) PutSpacesIndex(data []byte, previous *indexRevision) error {
 	if err := c.ensureDir("", path.Dir(remoteSpacesIndexPath)); err != nil {
 		return err
 	}
 	target := c.urlFor(c.root, remoteSpacesIndexPath)
-	return indexPutResult(sdkDoHTTP(http.MethodPut, target, c.headers(indexPutHeaders(etag)), data, c.allowInsecure))
+	headers, err := indexPutHeaders(previous)
+	if err == nil {
+		return indexPutResult(c.do(http.MethodPut, target, headers, data))
+	}
+	// A DAV server may expose its strong validator only through PROPFIND.
+	// Bind that validator to the exact bytes we merged before using it in a PUT.
+	if meta, ok := c.statFile(target); ok {
+		if headers, err = indexPutHeaders(&indexRevision{etag: meta.ETag}); err == nil {
+			readHeaders := map[string]string{"If-Match": headers["If-Match"]}
+			err := c.verifyIndexContents(target, readHeaders, previous.contentHash)
+			if err == nil {
+				err = indexPutResult(c.do(http.MethodPut, target, headers, data))
+			}
+			if !errors.Is(err, errIndexChanged) {
+				return err
+			}
+			// Some servers never accept the strong DAV property for the HTTP
+			// representation. Recheck the original bytes under an exclusive lock.
+		}
+	}
+	return c.putLockedIndex(target, data, previous.contentHash)
+}
+
+func (c *webdavClient) verifyIndexContents(target string, headers map[string]string, expectedHash string) error {
+	resp, err := c.do(http.MethodGet, target, headers, nil)
+	if err != nil {
+		return err
+	}
+	if resp.Status == http.StatusNotFound || resp.Status == http.StatusPreconditionFailed {
+		return errIndexChanged
+	}
+	data, _, err := parseDAVGetResponse(remoteSpacesIndexPath, resp)
+	if err != nil {
+		return err
+	}
+	if sha256HexBytes(data) != expectedHash {
+		return errIndexChanged
+	}
+	return nil
+}
+
+// A weak ETag cannot guard an If-Match write. Take an exclusive DAV write lock,
+// verify that the bytes we merged are still current, and submit the token on PUT.
+func (c *webdavClient) putLockedIndex(target string, data []byte, expectedHash string) (err error) {
+	const lockBody = `<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`
+	resp, err := c.do("LOCK", target, map[string]string{
+		"Content-Type": "application/xml; charset=utf-8", "Depth": "0", "Timeout": "Second-60", "If-Match": "*",
+	}, []byte(lockBody))
+	if err != nil {
+		return err
+	}
+	if resp.Status == http.StatusNotFound || resp.Status == http.StatusPreconditionFailed || resp.Status == http.StatusLocked {
+		return errIndexChanged
+	}
+	if resp.Status != http.StatusOK {
+		return fmt.Errorf("WebDAV 未提供空间索引的强 ETag，且无法获得写锁 (HTTP %d)", resp.Status)
+	}
+	token := strings.TrimSpace(headerIgnoreCase(resp.Headers, "Lock-Token"))
+	if len(token) < 3 || token[0] != '<' || token[len(token)-1] != '>' || strings.ContainsAny(token[1:len(token)-1], "<> \t\r\n") {
+		return errors.New("WebDAV 未返回有效的 Lock-Token")
+	}
+	defer func() {
+		unlock, unlockErr := c.do("UNLOCK", target, map[string]string{"Lock-Token": token}, nil)
+		if unlockErr == nil && unlock.Status != http.StatusNoContent {
+			unlockErr = fmt.Errorf("释放 WebDAV 写锁失败 (HTTP %d)", unlock.Status)
+		}
+		err = errors.Join(err, unlockErr)
+	}()
+	if err := c.verifyIndexContents(target, nil, expectedHash); err != nil {
+		return err
+	}
+	return indexPutResult(c.do(http.MethodPut, target, map[string]string{
+		"Content-Type": mimeForPath(remoteSpacesIndexPath), "If": "(" + token + ")",
+	}, data))
 }
 
 func (c *webdavClient) Put(prefix, rel string, data []byte) (RemoteObject, error) {
@@ -475,9 +567,9 @@ func (c *webdavClient) Put(prefix, rel string, data []byte) (RemoteObject, error
 		return RemoteObject{}, err
 	}
 	target := c.urlFor(c.root, prefix, rel)
-	resp, err := sdkDoHTTP(http.MethodPut, target, c.headers(map[string]string{
+	resp, err := c.do(http.MethodPut, target, map[string]string{
 		"Content-Type": mimeForPath(rel),
-	}), data, c.allowInsecure)
+	}, data)
 	if err != nil {
 		return RemoteObject{}, err
 	}
@@ -485,7 +577,7 @@ func (c *webdavClient) Put(prefix, rel string, data []byte) (RemoteObject, error
 }
 
 func (c *webdavClient) parseDAVPutResponse(target, rel string, size int64, resp httpResponse) (RemoteObject, error) {
-	if resp.Status >= 400 {
+	if resp.Status < 200 || resp.Status >= 300 {
 		return RemoteObject{}, fmt.Errorf("WebDAV 上传 %s 失败 (HTTP %d)", rel, resp.Status)
 	}
 	etag := cleanETag(headerIgnoreCase(resp.Headers, "ETag"))
@@ -535,13 +627,7 @@ func (c *webdavClient) PutBatch(prefix string, items []RemotePutItem) ([]RemoteP
 		target := c.urlFor(c.root, prefix, it.Rel)
 		targets[i] = target
 		reqIdx = append(reqIdx, i)
-		reqs = append(reqs, httpBatchRequest{
-			Method:            http.MethodPut,
-			URL:               target,
-			Headers:           c.headers(map[string]string{"Content-Type": mimeForPath(it.Rel)}),
-			Body:              it.Data,
-			AllowInsecureHTTP: c.allowInsecure,
-		})
+		reqs = append(reqs, c.request(http.MethodPut, target, map[string]string{"Content-Type": mimeForPath(it.Rel)}, it.Data))
 	}
 	if len(reqs) == 0 {
 		return out, nil
@@ -563,10 +649,10 @@ func (c *webdavClient) PutBatch(prefix string, items []RemotePutItem) ([]RemoteP
 }
 
 func (c *webdavClient) statFile(target string) (RemoteObject, bool) {
-	resp, err := sdkDoHTTP("PROPFIND", target, c.headers(map[string]string{
+	resp, err := c.do("PROPFIND", target, map[string]string{
 		"Depth":        "0",
 		"Content-Type": "application/xml; charset=utf-8",
-	}), []byte(propfindBody), c.allowInsecure)
+	}, []byte(propfindBody))
 	if err != nil || (resp.Status != http.StatusMultiStatus && resp.Status != http.StatusOK) {
 		return RemoteObject{}, false
 	}
@@ -591,14 +677,14 @@ func (c *webdavClient) statFile(target string) (RemoteObject, bool) {
 }
 
 func (c *webdavClient) Delete(prefix, rel string) error {
-	resp, err := sdkDoHTTP(http.MethodDelete, c.urlFor(c.root, prefix, rel), c.headers(nil), nil, c.allowInsecure)
+	resp, err := c.do(http.MethodDelete, c.urlFor(c.root, prefix, rel), nil, nil)
 	if err != nil {
 		return err
 	}
 	if resp.Status == http.StatusNotFound {
 		return nil
 	}
-	if resp.Status >= 400 {
+	if resp.Status < 200 || resp.Status >= 300 {
 		return fmt.Errorf("WebDAV 删除 %s 失败 (HTTP %d)", rel, resp.Status)
 	}
 	return nil

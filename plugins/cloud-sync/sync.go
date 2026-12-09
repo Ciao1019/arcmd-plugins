@@ -94,20 +94,21 @@ type syncStats struct {
 }
 
 type syncRecord struct {
-	Time          string   `json:"time"`
-	Provider      string   `json:"provider"`
-	Trigger       string   `json:"trigger"`
-	Spaces        []string `json:"spaces,omitempty"`
-	Uploaded      int      `json:"uploaded"`
-	Downloaded    int      `json:"downloaded"`
-	Merged        int      `json:"merged"`
-	DeletedLocal  int      `json:"deletedLocal"`
-	DeletedRemote int      `json:"deletedRemote"`
-	Conflicts     int      `json:"conflicts"`
-	Skipped       int      `json:"skipped"`
-	Oversized     int      `json:"oversized,omitempty"`
-	DurationMS    int64    `json:"durationMs"`
-	Error         string   `json:"error,omitempty"`
+	SyncedSpaceIDs []string `json:"-"`
+	Time           string   `json:"time"`
+	Provider       string   `json:"provider"`
+	Trigger        string   `json:"trigger"`
+	Spaces         []string `json:"spaces,omitempty"`
+	Uploaded       int      `json:"uploaded"`
+	Downloaded     int      `json:"downloaded"`
+	Merged         int      `json:"merged"`
+	DeletedLocal   int      `json:"deletedLocal"`
+	DeletedRemote  int      `json:"deletedRemote"`
+	Conflicts      int      `json:"conflicts"`
+	Skipped        int      `json:"skipped"`
+	Oversized      int      `json:"oversized,omitempty"`
+	DurationMS     int64    `json:"durationMs"`
+	Error          string   `json:"error,omitempty"`
 }
 
 func backendFromConfig(cfg map[string]any) (RemoteBackend, error) {
@@ -156,9 +157,10 @@ func runSync(cfg map[string]any, trigger string) (syncRecord, error) {
 func runSyncSpaces(cfg map[string]any, trigger string, onlySpaceIDs []string) (syncRecord, error) {
 	start := time.Now()
 	rec := syncRecord{
-		Time:     start.Format(time.RFC3339),
-		Provider: strCfg(cfg, "provider"),
-		Trigger:  trigger,
+		SyncedSpaceIDs: []string{},
+		Time:           start.Format(time.RFC3339),
+		Provider:       strCfg(cfg, "provider"),
+		Trigger:        trigger,
 	}
 	if rec.Provider == "" {
 		rec.Provider = "s3"
@@ -244,6 +246,7 @@ func runSyncSpaces(cfg map[string]any, trigger string, onlySpaceIDs []string) (s
 			}
 		} else {
 			syncedOK = append(syncedOK, sp)
+			rec.SyncedSpaceIDs = append(rec.SyncedSpaceIDs, sp.ID)
 		}
 	}
 	if len(syncedOK) > 0 {
@@ -343,7 +346,7 @@ func spaceBindingsCfg(cfg map[string]any) map[string]spaceBinding {
 	return out
 }
 
-func loadRemoteSpacesIndex(backend RemoteBackend) (remoteSpacesIndex, *RemoteObject, error) {
+func loadRemoteSpacesIndex(backend RemoteBackend) (remoteSpacesIndex, *indexRevision, error) {
 	data, meta, err := backend.Get("", remoteSpacesIndexPath)
 	if errors.Is(err, errRemoteNotFound) {
 		return remoteSpacesIndex{Version: 1, Spaces: map[string]remoteSpaceEntry{}}, nil, nil
@@ -359,7 +362,7 @@ func loadRemoteSpacesIndex(backend RemoteBackend) (remoteSpacesIndex, *RemoteObj
 		return remoteSpacesIndex{}, nil, errors.New("不支持的远端空间索引格式")
 	}
 	idx.Version = 1
-	return idx, &meta, nil
+	return idx, &indexRevision{etag: meta.ETag, contentHash: sha256HexBytes(data)}, nil
 }
 
 func listRemoteSpaces(backend RemoteBackend) ([]remoteSpaceEntry, error) {
@@ -519,14 +522,7 @@ func updateRemoteSpacesIndex(backend RemoteBackend, changes []spaceIndexChange) 
 	if err != nil {
 		return err
 	}
-	var etag string
-	if previous != nil {
-		etag = previous.ETag
-		if etag == "" {
-			return errors.New("远端未提供空间索引的 ETag，无法安全更新")
-		}
-	}
-	return backend.PutSpacesIndex(append(raw, '\n'), etag)
+	return backend.PutSpacesIndex(append(raw, '\n'), previous)
 }
 
 func sanitizeSpaceFolder(name string) string {
@@ -862,6 +858,25 @@ func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats
 		}
 	}
 
+	// GET and PROPFIND may provide different sets of validators. Keep the
+	// listing's validators when the downloaded representation lacks them.
+	getRemote := func(rel string) ([]byte, RemoteObject, error) {
+		pg, ok := prefetchedGet[rel]
+		if ok {
+			delete(prefetchedGet, rel)
+		} else {
+			pg.Data, pg.Meta, pg.Err = backend.Get(prefix, rel)
+		}
+		listed := remoteMap[rel]
+		if pg.Meta.ETag == "" || isWeakETag(pg.Meta.ETag) && listed.ETag != "" {
+			pg.Meta.ETag = listed.ETag
+		}
+		if pg.Meta.ModTimeUnix == 0 {
+			pg.Meta.ModTimeUnix = listed.ModTimeUnix
+		}
+		return pg.Data, pg.Meta, pg.Err
+	}
+
 	prefetchPuts := func(startIdx int) {
 		var items []RemotePutItem
 		metas := make([]spaceFileMeta, 0, syncBatchMaxCount)
@@ -1012,23 +1027,10 @@ func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats
 
 		case !hasBase && !hasLoc && hasRem:
 			// Case B: new remote file -> download.
-			var (
-				data  []byte
-				rMeta RemoteObject
-				err   error
-			)
-			if pg, ok := prefetchedGet[rel]; ok {
-				delete(prefetchedGet, rel)
-				data, rMeta, err = pg.Data, pg.Meta, pg.Err
-			} else {
+			if _, ok := prefetchedGet[rel]; !ok {
 				prefetchGets(idx)
-				if pg, ok := prefetchedGet[rel]; ok {
-					delete(prefetchedGet, rel)
-					data, rMeta, err = pg.Data, pg.Meta, pg.Err
-				} else {
-					data, rMeta, err = backend.Get(prefix, rel)
-				}
 			}
+			data, rMeta, err := getRemote(rel)
 			if err != nil {
 				keepErr(err)
 				continue
@@ -1071,7 +1073,7 @@ func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats
 
 		case !hasBase && hasLoc && hasRem:
 			// Case C: both exist without baseline.
-			rData, rMeta, err := backend.Get(prefix, rel)
+			rData, rMeta, err := getRemote(rel)
 			if err != nil {
 				keepErr(err)
 				continue
@@ -1146,23 +1148,10 @@ func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats
 				stats.Uploaded++
 
 			case !locChanged && remChanged:
-				var (
-					rData []byte
-					rMeta RemoteObject
-					err   error
-				)
-				if pg, ok := prefetchedGet[rel]; ok {
-					delete(prefetchedGet, rel)
-					rData, rMeta, err = pg.Data, pg.Meta, pg.Err
-				} else {
+				if _, ok := prefetchedGet[rel]; !ok {
 					prefetchGets(idx)
-					if pg, ok := prefetchedGet[rel]; ok {
-						delete(prefetchedGet, rel)
-						rData, rMeta, err = pg.Data, pg.Meta, pg.Err
-					} else {
-						rData, rMeta, err = backend.Get(prefix, rel)
-					}
 				}
+				rData, rMeta, err := getRemote(rel)
 				if err != nil {
 					keepOldBase()
 					keepErr(err)
@@ -1221,7 +1210,7 @@ func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats
 				stats.Downloaded++
 
 			default: // locChanged && remChanged
-				rData, rMeta, err := backend.Get(prefix, rel)
+				rData, rMeta, err := getRemote(rel)
 				if err != nil {
 					keepOldBase()
 					keepErr(err)
@@ -1263,7 +1252,7 @@ func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats
 			// Case E: deleted locally.
 			if remoteChanged(rem, prev) {
 				// Remote was updated after local deleted; preserve remote edits.
-				rData, rMeta, err := backend.Get(prefix, rel)
+				rData, rMeta, err := getRemote(rel)
 				if err != nil {
 					keepOldBase()
 					keepErr(err)
@@ -1507,7 +1496,7 @@ func makeBaseline(local spaceFileMeta, remote RemoteObject) baselineEntry {
 
 func remoteChanged(cur RemoteObject, prev baselineEntry) bool {
 	if prev.RemoteETag != "" && cur.ETag != "" {
-		return cur.ETag != prev.RemoteETag || cur.Size != prev.RemoteSize
+		return etagValue(cur.ETag) != etagValue(prev.RemoteETag) || cur.Size != prev.RemoteSize
 	}
 	return cur.Size != prev.RemoteSize || cur.ModTimeUnix != prev.RemoteModUnix
 }

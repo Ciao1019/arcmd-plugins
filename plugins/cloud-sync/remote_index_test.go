@@ -106,7 +106,11 @@ func TestRemoteSpaceIndexWritePreconditions(t *testing.T) {
 					}
 					return encodeTestFrame(hostReply{OK: true, Status: http.StatusPreconditionFailed}, nil)
 				})
-				if err := b.PutSpacesIndex([]byte("{}"), etag); !errors.Is(err, errIndexChanged) {
+				var previous *indexRevision
+				if etag != "" {
+					previous = &indexRevision{etag: etag}
+				}
+				if err := b.PutSpacesIndex([]byte("{}"), previous); !errors.Is(err, errIndexChanged) {
 					t.Fatalf("precondition failure = %v", err)
 				}
 			}
@@ -168,5 +172,94 @@ func TestRemoteSpaceIndexRetriesFailedPublish(t *testing.T) {
 	idx, _, err := loadRemoteSpacesIndex(backend)
 	if err != nil || idx.Spaces["Work"].Icon != "after" {
 		t.Fatalf("failed write lost local metadata update: %+v, %v", idx, err)
+	}
+}
+
+func TestDAVWeakIndexValidatorPreservesConcurrentUpdates(t *testing.T) {
+	const original = `{"version":1,"spaces":{}}`
+	const changed = `{"version":1,"spaces":{"Other":{"name":"Other"}}}`
+	for _, tc := range []struct {
+		name                  string
+		property              string
+		conditionalReadStatus int
+		underLock             string
+		lockStatus            int
+		wantPut               bool
+		wantChanged           bool
+	}{
+		{"strong DAV property", `"stored"`, 200, "", 0, true, false},
+		{"weak GET refuses DAV validator", `"stored"`, 412, original, 200, true, false},
+		{"only weak validator", `W/"stored"`, 0, original, 200, true, false},
+		{"concurrent writer before lock", `W/"stored"`, 0, changed, 200, false, true},
+		{"locking unavailable", `W/"stored"`, 0, "", 405, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testDAV(t, "https://dav.example", "")
+			c.knownDirs[".arcmd-sync"] = true
+			env := newMockHostEnv()
+			env.attach(t)
+			locked, unlocked, put := false, false, false
+			env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
+				if !req.NoRedirect {
+					t.Fatalf("redirects enabled for %s", req.Method)
+				}
+				switch req.Method {
+				case "GET":
+					if req.Headers["Accept-Encoding"] != "identity" {
+						t.Fatal("compressed index representation requested")
+					}
+					if tag := req.Headers["If-Match"]; tag != "" {
+						if tag != `"stored"` || tc.conditionalReadStatus == 0 {
+							t.Fatalf("unexpected conditional read %q", tag)
+						}
+						return hostReply{OK: true, Status: tc.conditionalReadStatus}, []byte(original), nil
+					}
+					data := original
+					if locked {
+						data = tc.underLock
+					}
+					return hostReply{OK: true, Status: 200, Headers: map[string]string{"ETag": `W/"wire"`}}, []byte(data), nil
+				case "PROPFIND":
+					xml := davOpen + davEntry("/.arcmd-sync/spaces.json", "<D:getetag>"+tc.property+"</D:getetag>") + davClose
+					return hostReply{OK: true, Status: 207}, []byte(xml), nil
+				case "LOCK":
+					if tc.lockStatus == 0 || req.Headers["If-Match"] != "*" {
+						t.Fatal("unexpected lock request")
+					}
+					locked = tc.lockStatus == 200
+					return hostReply{OK: true, Status: tc.lockStatus, Headers: map[string]string{"Lock-Token": "<urn:uuid:test>"}}, nil, nil
+				case "UNLOCK":
+					if !locked || req.Headers["Lock-Token"] != "<urn:uuid:test>" {
+						t.Fatal("wrong unlock token")
+					}
+					locked, unlocked = false, true
+					return hostReply{OK: true, Status: 204}, nil, nil
+				case "PUT":
+					if !tc.wantPut || string(body) != "new" {
+						t.Fatal("unexpected index overwrite")
+					}
+					if locked {
+						if req.Headers["If"] != "(<urn:uuid:test>)" || req.Headers["If-Match"] != "" {
+							t.Fatal("missing DAV lock precondition")
+						}
+					} else if req.Headers["If-Match"] != `"stored"` {
+						t.Fatal("missing strong If-Match")
+					}
+					put = true
+					return hostReply{OK: true, Status: 204}, nil, nil
+				default:
+					t.Fatalf("unexpected %s", req.Method)
+					return hostReply{}, nil, nil
+				}
+			}
+			_, rev, err := loadRemoteSpacesIndex(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = c.PutSpacesIndex([]byte("new"), rev)
+			if tc.wantPut != (err == nil) || tc.wantChanged != errors.Is(err, errIndexChanged) || put != tc.wantPut || locked || unlocked != (tc.lockStatus == 200) {
+				t.Fatalf("put=%v locked=%v unlocked=%v err=%v", put, locked, unlocked, err)
+			}
+		})
 	}
 }
