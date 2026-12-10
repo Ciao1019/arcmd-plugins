@@ -252,6 +252,35 @@ func TestDAVDownloadRejectsPartialOrEncodedBodies(t *testing.T) {
 	}
 }
 
+func TestS3DownloadIdentityHeaderAndRejectsPartialOrEncodedBodies(t *testing.T) {
+	c := testS3(t)
+	env := newMockHostEnv()
+	env.attach(t)
+	env.httpFn = func(req hostRequest, _ []byte) (hostReply, []byte, error) {
+		if req.Method == "GET" && req.Headers["Accept-Encoding"] != "identity" {
+			return hostReply{}, nil, fmt.Errorf("S3 GET missing Accept-Encoding: identity: %+v", req.Headers)
+		}
+		if req.Method == "GET" && !strings.Contains(req.Headers["Authorization"], "accept-encoding") {
+			return hostReply{}, nil, fmt.Errorf("Accept-Encoding not signed in SigV4: %q", req.Headers["Authorization"])
+		}
+		return hostReply{OK: true, Status: 200, Headers: map[string]string{"ETag": `"ok"`}}, []byte("hello"), nil
+	}
+	if data, meta, err := c.Get("Work", "note.md"); err != nil || string(data) != "hello" || meta.ETag != "ok" {
+		t.Fatalf("Get: data=%q meta=%+v err=%v", data, meta, err)
+	}
+	if rows, err := c.GetBatch("Work", []string{"note.md"}); err != nil || len(rows) != 1 || rows[0].Err != nil || string(rows[0].Data) != "hello" {
+		t.Fatalf("GetBatch: %+v, err=%v", rows, err)
+	}
+	for _, resp := range []httpResponse{
+		{Status: 206, Body: []byte("partial")},
+		{Status: 200, Headers: map[string]string{"Content-Encoding": "gzip"}, Body: []byte("encoded")},
+	} {
+		if data, _, err := parseS3GetResponse("note.md", resp); err == nil || data != nil {
+			t.Fatalf("incomplete S3 representation accepted: data=%q err=%v", data, err)
+		}
+	}
+}
+
 func TestDAVListedMetadataSurvivesDownloadsAndConflicts(t *testing.T) {
 	env := newMockHostEnv()
 	env.attach(t)
