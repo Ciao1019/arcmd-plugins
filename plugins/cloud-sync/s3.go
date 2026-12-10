@@ -282,8 +282,11 @@ func parseS3GetResponse(rel string, resp httpResponse) ([]byte, RemoteObject, er
 	if resp.Status == http.StatusNotFound {
 		return nil, RemoteObject{}, fmt.Errorf("%w: %v", errRemoteNotFound, parseS3Error(resp.Status, resp.Body, resp.Headers))
 	}
-	if resp.Status >= 300 {
+	if resp.Status != http.StatusOK {
 		return nil, RemoteObject{}, parseS3Error(resp.Status, resp.Body, resp.Headers)
+	}
+	if enc := strings.TrimSpace(headerIgnoreCase(resp.Headers, "Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
+		return nil, RemoteObject{}, fmt.Errorf("S3 下载 %s 返回了未请求的内容编码 %q", rel, enc)
 	}
 	var modUnix int64
 	if lm := headerIgnoreCase(resp.Headers, "Last-Modified"); lm != "" {
@@ -325,11 +328,50 @@ func (c *s3Client) GetBatch(prefix string, rels []string) ([]RemoteGetResult, er
 }
 
 func (c *s3Client) PutSpacesIndex(data []byte, previous *indexRevision) error {
+	key := joinSlash(c.prefix, remoteSpacesIndexPath)
 	headers, err := indexPutHeaders(previous)
+	if err == nil {
+		return indexPutResult(c.do(http.MethodPut, key, nil, headers, data))
+	}
+	// Some S3 gateways or edge proxies weaken or omit ETag on GET (e.g. compression).
+	// Probe HEAD for a strong ETag and bind it to the merged bytes before PUT.
+	headResp, headErr := c.do(http.MethodHead, key, nil, nil, nil)
+	if headErr != nil {
+		return headErr
+	}
+	if headResp.Status == http.StatusNotFound {
+		return errIndexChanged
+	}
+	if headResp.Status != http.StatusOK {
+		return parseS3Error(headResp.Status, headResp.Body, headResp.Headers)
+	}
+	headETag := cleanETag(headerIgnoreCase(headResp.Headers, "ETag"))
+	headers, err = indexPutHeaders(&indexRevision{etag: headETag})
 	if err != nil {
 		return err
 	}
-	return indexPutResult(c.do(http.MethodPut, joinSlash(c.prefix, remoteSpacesIndexPath), nil, headers, data))
+	if err := c.verifyIndexContents(key, headers["If-Match"], previous.contentHash); err != nil {
+		return err
+	}
+	return indexPutResult(c.do(http.MethodPut, key, nil, headers, data))
+}
+
+func (c *s3Client) verifyIndexContents(key, ifMatch, expectedHash string) error {
+	resp, err := c.do(http.MethodGet, key, nil, map[string]string{"If-Match": ifMatch}, nil)
+	if err != nil {
+		return err
+	}
+	if resp.Status == http.StatusPreconditionFailed || resp.Status == http.StatusNotFound {
+		return errIndexChanged
+	}
+	data, _, err := parseS3GetResponse(remoteSpacesIndexPath, resp)
+	if err != nil {
+		return err
+	}
+	if sha256HexBytes(data) != expectedHash {
+		return errIndexChanged
+	}
+	return nil
 }
 
 func (c *s3Client) Put(prefix, rel string, data []byte) (RemoteObject, error) {
@@ -457,6 +499,9 @@ func (c *s3Client) prepareRequest(method, objectKey string, query map[string]str
 		"Host":                 host,
 		"x-amz-date":           amzDate,
 		"x-amz-content-sha256": payloadHash,
+	}
+	if method == http.MethodGet && objectKey != "" {
+		headers["Accept-Encoding"] = "identity"
 	}
 	for k, v := range extraHeaders {
 		headers[k] = v

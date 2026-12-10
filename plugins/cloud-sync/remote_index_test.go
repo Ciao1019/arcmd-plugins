@@ -2,7 +2,9 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -263,6 +265,90 @@ func TestDAVWeakIndexValidatorPreservesConcurrentUpdates(t *testing.T) {
 			err = c.PutSpacesIndex([]byte("new"), rev)
 			if tc.wantPut != (err == nil) || tc.wantChanged != errors.Is(err, errIndexChanged) || put != tc.wantPut || locked || unlocked != (tc.lockStatus == 200) {
 				t.Fatalf("put=%v locked=%v unlocked=%v err=%v", put, locked, unlocked, err)
+			}
+		})
+	}
+}
+
+func TestS3WeakIndexValidatorAndHeadFallback(t *testing.T) {
+	const original = `{"version":1,"spaces":{}}`
+	const changed = `{"version":1,"spaces":{"Other":{"name":"Other"}}}`
+	for _, tc := range []struct {
+		name                  string
+		getETag               string
+		headStatus            int
+		headETag              string
+		conditionalReadStatus int
+		conditionalReadBody   string
+		putStatus             int
+		wantPut               bool
+		wantChanged           bool
+	}{
+		{"weak GET falls back to strong HEAD", `W/"wire"`, 200, `"stored"`, 200, original, 200, true, false},
+		{"missing GET ETag falls back to strong HEAD", "", 200, `"stored"`, 200, original, 200, true, false},
+		{"concurrent writer detected on conditional read", `W/"wire"`, 200, `"stored"`, 200, changed, 0, false, true},
+		{"concurrent writer before conditional read", `W/"wire"`, 200, `"stored"`, 412, "", 0, false, true},
+		{"deleted before HEAD fallback", `W/"wire"`, 404, "", 0, "", 0, false, true},
+		{"concurrent writer before PUT", `W/"wire"`, 200, `"stored"`, 200, original, 412, false, true},
+		{"weak HEAD cannot satisfy If-Match", `W/"wire"`, 200, `W/"still-weak"`, 0, "", 0, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testS3(t)
+			env := newMockHostEnv()
+			env.attach(t)
+			put := false
+			env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
+				if !req.NoRedirect {
+					return hostReply{}, nil, fmt.Errorf("redirects enabled for %s", req.Method)
+				}
+				switch req.Method {
+				case "GET":
+					if req.Headers["Accept-Encoding"] != "identity" {
+						return hostReply{}, nil, errors.New("compressed S3 index representation requested")
+					}
+					if !strings.Contains(req.Headers["Authorization"], "accept-encoding") {
+						return hostReply{}, nil, fmt.Errorf("Accept-Encoding not signed in SigV4: %q", req.Headers["Authorization"])
+					}
+					if tag := req.Headers["If-Match"]; tag != "" {
+						if tag != `"stored"` || tc.conditionalReadStatus == 0 {
+							return hostReply{}, nil, fmt.Errorf("unexpected conditional read %q", tag)
+						}
+						return hostReply{OK: true, Status: tc.conditionalReadStatus}, []byte(tc.conditionalReadBody), nil
+					}
+					headers := map[string]string{}
+					if tc.getETag != "" {
+						headers["ETag"] = tc.getETag
+					}
+					return hostReply{OK: true, Status: 200, Headers: headers}, []byte(original), nil
+				case "HEAD":
+					if tc.headStatus == 0 {
+						return hostReply{}, nil, errors.New("unexpected HEAD request")
+					}
+					headers := map[string]string{}
+					if tc.headETag != "" {
+						headers["ETag"] = tc.headETag
+					}
+					return hostReply{OK: true, Status: tc.headStatus, Headers: headers}, nil, nil
+				case "PUT":
+					if tc.putStatus == 0 || string(body) != "new" {
+						return hostReply{}, nil, errors.New("unexpected index overwrite")
+					}
+					if req.Headers["If-Match"] != `"stored"` {
+						return hostReply{}, nil, fmt.Errorf("missing strong If-Match: %q", req.Headers["If-Match"])
+					}
+					put = tc.putStatus >= 200 && tc.putStatus < 300
+					return hostReply{OK: true, Status: tc.putStatus}, nil, nil
+				default:
+					return hostReply{}, nil, fmt.Errorf("unexpected %s", req.Method)
+				}
+			}
+			_, rev, err := loadRemoteSpacesIndex(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = c.PutSpacesIndex([]byte("new"), rev)
+			if tc.wantPut != (err == nil) || tc.wantChanged != errors.Is(err, errIndexChanged) || put != tc.wantPut {
+				t.Fatalf("put=%v wantPut=%v wantChanged=%v err=%v", put, tc.wantPut, tc.wantChanged, err)
 			}
 		})
 	}
