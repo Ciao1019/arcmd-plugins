@@ -183,3 +183,16 @@ func joinSlash(parts ...string) string {
 	}
 	return strings.Join(clean, "/")
 }
+
+func summarizeErrorBody(body []byte) string {
+	text := strings.Join(strings.Fields(string(body)), " ")
+	if text == "" {
+		return ""
+	}
+	const maxRunes = 120
+	runes := []rune(text)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes]) + "..."
+	}
+	return text
+}

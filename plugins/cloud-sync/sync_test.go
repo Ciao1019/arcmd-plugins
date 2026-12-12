@@ -1144,3 +1144,36 @@ func TestSDKBatchFallbackOnOlderHost(t *testing.T) {
 		t.Fatalf("sdkDoHTTPBatch fallback failed: resps=%+v err=%v", resps, err)
 	}
 }
+
+func TestErrorFormattingAndJianguoyun409Fallback(t *testing.T) {
+	t.Run("WebDAV 409 on remote spaces index falls back to empty index", func(t *testing.T) {
+		setNativeHostBridge(func(reqFrame []byte) ([]byte, error) {
+			return encodeTestFrame(hostReply{OK: true, Status: http.StatusConflict}, []byte("parent folder does not exist"))
+		})
+		defer setNativeHostBridge(nil)
+
+		c, err := newWebDAVClient("https://dav.jianguoyun.com/dav/", "u", "p", "ArcMD", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idx, rev, err := loadRemoteSpacesIndex(c)
+		if err != nil || rev != nil || len(idx.Spaces) != 0 {
+			t.Fatalf("expected empty index on 409, got idx=%+v rev=%+v err=%v", idx, rev, err)
+		}
+
+		_, _, err = c.Get("Work", "Note.md")
+		if err == nil || errors.Is(err, errRemoteNotFound) || !strings.Contains(err.Error(), "parent folder does not exist") {
+			t.Fatalf("expected non-not-found error with body summary, got %v", err)
+		}
+	})
+
+	t.Run("S3 non-XML error includes body summary and request ID", func(t *testing.T) {
+		err := parseS3Error(http.StatusBadRequest, []byte("invalid\n  payload   token"), map[string]string{
+			"X-Oss-Request-Id": "req-12345",
+		})
+		msg := err.Error()
+		if !strings.Contains(msg, "400") || !strings.Contains(msg, "invalid payload token") || !strings.Contains(msg, "req-12345") {
+			t.Fatalf("unexpected S3 error message: %s", msg)
+		}
+	})
+}
