@@ -1,8 +1,8 @@
 {
   "id": "dev.arcmd.cloud-sync",
   "name": "云端同步",
-  "version": "0.2.5",
-  "description": "通过 S3（兼容 R2 / OSS / COS / MinIO）或 WebDAV（坚果云 / Nextcloud / Alist）双向增量同步空间文档与附件。",
+  "version": "0.3.0",
+  "description": "通过 S3（兼容 R2 / OSS / COS / MinIO）、WebDAV（坚果云 / Nextcloud / Alist）或自托管服务双向增量同步空间文档与附件。",
   "author": "ArcMD",
   "homepage": "https://github.com/Ciao1019/arcmd-plugins",
   "license": "MIT",
@@ -56,7 +56,8 @@
         "default": "s3",
         "options": [
           { "value": "s3", "label": "S3 对象存储" },
-          { "value": "webdav", "label": "WebDAV" }
+          { "value": "webdav", "label": "WebDAV" },
+          { "value": "selfhosted", "label": "自托管" }
         ]
       },
       {
@@ -226,6 +227,29 @@
         "when": { "field": "provider", "equals": "webdav" }
       },
       {
+        "id": "selfHostedDomain",
+        "title": "域名",
+        "description": "仅填域名，可带端口，省略 https:// 和路径。",
+        "group": "连接设置",
+        "type": "string",
+        "placeholder": "sync.example.com",
+        "when": { "field": "provider", "equals": "selfhosted" }
+      },
+      {
+        "id": "selfHostedUsername",
+        "title": "账号",
+        "group": "连接设置",
+        "type": "string",
+        "when": { "field": "provider", "equals": "selfhosted" }
+      },
+      {
+        "id": "selfHostedPassword",
+        "title": "密码",
+        "group": "连接设置",
+        "type": "secret",
+        "when": { "field": "provider", "equals": "selfhosted" }
+      },
+      {
         "id": "spaces",
         "title": "选择要同步的空间",
         "description": "勾选要同步的本机空间，或从云端拉取新空间到本地。每个空间同步到远端对应目录，跳过本地版本历史快照。",
@@ -265,7 +289,7 @@
       {
         "id": "allowInsecureHTTP",
         "title": "允许非加密 HTTP",
-        "description": "仅建议在局域网 NAS 上开启；本机 localhost 默认允许。",
+        "description": "仅适用于 S3 和 WebDAV，建议仅在局域网 NAS 上开启。本机 localhost 默认允许。",
         "group": "自动同步",
         "type": "bool",
         "default": false
