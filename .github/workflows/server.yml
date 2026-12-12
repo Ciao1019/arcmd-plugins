@@ -1,0 +1,94 @@
+name: Self-hosted sync server
+
+on:
+  pull_request:
+    paths:
+      - "server/**"
+      - ".github/workflows/server.yml"
+  push:
+    branches: [main]
+    tags: ["server-v*"]
+    paths:
+      - "server/**"
+      - ".github/workflows/server.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache: false
+      - name: Test server and installer
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race ./...
+          bash integration/install_test.sh
+      - name: Build and verify both Linux architectures
+        run: |
+          bash package.sh
+          cd bin
+          sha256sum -c SHA256SUMS.txt
+          bash ArcSync-install.sh --check
+      - name: Smoke test the packaged Compose service
+        run: |
+          docker compose config -q
+          tar -xzf bin/ArcSync-compose.tar.gz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/ArcSync"
+          sed -i 's/CHANGE_ME/compose-test-only/' compose.yaml
+          trap 'docker compose down' EXIT
+          docker compose up -d --build
+          code=$(curl --retry 5 --retry-connrefused -fsS -o /dev/null -w '%{http_code}' \
+            -u arcmd:compose-test-only -X PROPFIND -H 'Depth: 0' http://127.0.0.1:8080/dav/)
+          test "$code" = 207
+      - name: Prepare versioned installation commands for the release
+        if: startsWith(github.ref, 'refs/tags/server-v')
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^server-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          sed -n '/^### 宿主机/,$p' README.md |
+            sed "s|server-vX.Y.Z|$GITHUB_REF_NAME|g; s|https://github.com/Ciao1019/arcmd-plugins|$GITHUB_SERVER_URL/$GITHUB_REPOSITORY|g" > bin/notes.md
+          grep -Fq "/download/$GITHUB_REF_NAME" bin/notes.md
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/server-v')
+        with:
+          name: server-release
+          if-no-files-found: error
+          path: |
+            server/bin/ArcSync-install.sh
+            server/bin/ArcSync-compose.tar.gz
+            server/bin/arcsync-linux-amd64
+            server/bin/arcsync-linux-arm64
+            server/bin/SHA256SUMS.txt
+            server/bin/notes.md
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/server-v')
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-release
+      - name: Publish immutable server release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^server-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          sha256sum -c SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
+            --title "ArcSync ${GITHUB_REF_NAME#server-}" \
+            --notes-file notes.md \
+            ArcSync-install.sh ArcSync-compose.tar.gz arcsync-linux-amd64 arcsync-linux-arm64 SHA256SUMS.txt
