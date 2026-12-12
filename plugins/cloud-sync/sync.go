@@ -133,6 +133,8 @@ func backendFromConfig(cfg map[string]any) (RemoteBackend, error) {
 			boolCfg(cfg, "s3PathStyle"),
 			allowInsecure,
 		)
+	case "selfhosted":
+		return newSelfHostedClient(cfg)
 	case "webdav":
 		pass, err := sdkGetSecret("webdavPassword")
 		if err != nil {

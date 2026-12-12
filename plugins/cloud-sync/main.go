@@ -152,12 +152,20 @@ func latestSyncStatusLine() string {
 	return formatSyncSummary(last)
 }
 
+func providerLabel(provider string) string {
+	switch provider {
+	case "":
+		return "S3"
+	case "selfhosted":
+		return "自托管"
+	default:
+		return strings.ToUpper(provider)
+	}
+}
+
 func renderStatusMarkdown(cfg map[string]any) string {
 	var b strings.Builder
-	provider := strings.ToUpper(strCfg(cfg, "provider"))
-	if provider == "" {
-		provider = "S3"
-	}
+	provider := providerLabel(strCfg(cfg, "provider"))
 	spaces := strSliceCfg(cfg, "spaces")
 	b.WriteString("# 云端同步记录\n\n")
 	fmt.Fprintf(&b, "- **同步方式**: %s\n", provider)
@@ -186,7 +194,7 @@ func renderStatusMarkdown(cfg map[string]any) string {
 		if spNames == "" {
 			spNames = "-"
 		}
-		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n", r.Time, strings.ToUpper(r.Provider), trig, spNames, res)
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n", r.Time, providerLabel(r.Provider), trig, spNames, res)
 	}
 	return b.String()
 }

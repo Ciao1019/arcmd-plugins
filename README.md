@@ -5,10 +5,16 @@ Official plugin marketplace and WASM (`GOOS=wasip1 GOARCH=wasm`) plugins for [Ar
 ## Repository Layout
 
 - `plugins/` — Official first-party plugins maintained in this repository:
-  - `plugins/cloud-sync` (`dev.arcmd.cloud-sync`) — Incremental 3-way sync via S3-compatible storage (R2 / OSS / COS / MinIO) or WebDAV.
+  - `plugins/cloud-sync` (`dev.arcmd.cloud-sync`) — Incremental 3-way sync via S3-compatible storage (R2 / OSS / COS / MinIO), WebDAV, or a self-hosted ArcMD endpoint (HTTPS, `/dav/`, root `ArcMD`).
   - `plugins/image-host` (`dev.arcmd.image-host`) — Auto-upload pasted/dropped images to S3 or custom HTTP image hosts and insert remote URLs.
 - `community/` — Reserved for community plugin listing manifests.
 - `scripts/build_catalog.go` — Compiles all `plugins/*` into reproducible `.wasm` + `.zip` packages and generates `dist/index.json`.
+
+## Self-hosted sync
+
+In **云端同步 → 同步方式 → 自托管**, enter the domain (e.g. `sync.example.com` or `sync.example.com:8443`), username and password. The plugin connects to `https://<domain>/dav/` with HTTP Basic authentication and stores spaces under `ArcMD/`. Use a trusted HTTPS reverse proxy that forwards WebDAV methods and the Authorization header. For a custom URL or root directory, use the WebDAV option.
+
+Check the selected spaces on each device before syncing. On a new device, use the existing remote space picker to pull your spaces. Older ArcMD versions may require manual space selection and may not refresh the remote list for this mode. The same server also works in WebDAV mode with the URL and root above.
 
 ## Release Architecture
 
