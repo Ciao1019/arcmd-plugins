@@ -229,7 +229,7 @@
       {
         "id": "selfHostedDomain",
         "title": "域名",
-        "description": "仅填写域名，可带端口。自动通过 HTTPS 连接 /dav/，请先配置反向代理。",
+        "description": "仅填域名，可带端口，省略 https:// 和路径。",
         "group": "连接设置",
         "type": "string",
         "placeholder": "sync.example.com",
@@ -245,7 +245,6 @@
       {
         "id": "selfHostedPassword",
         "title": "密码",
-        "description": "保存在本机凭据目录，与 WebDAV 密码分开保存。",
         "group": "连接设置",
         "type": "secret",
         "when": { "field": "provider", "equals": "selfhosted" }
