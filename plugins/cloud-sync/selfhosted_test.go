@@ -16,6 +16,7 @@ func TestSelfHostedUsesFixedDAVAndSeparateCredentials(t *testing.T) {
 		"provider": "selfhosted", "selfHostedDomain": " Sync.Example.com:8443 ", "selfHostedUsername": "alice",
 		"webdavURL": "http://other.invalid/", "webdavRoot": "ignored", "allowInsecureHTTP": true,
 	}
+	e.config = cfg
 	client, err := backendFromConfig(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -76,6 +77,11 @@ func TestSelfHostedRequiresDomainAndCredentials(t *testing.T) {
 		t.Fatal("must not fall back to a saved WebDAV password")
 	}
 	e.secrets["selfHostedPassword"] = "secret"
+	e.config = map[string]any{"provider": "selfhosted", "selfHostedDomain": "new.example.com", "selfHostedUsername": "alice"}
+	if _, err := backendFromConfig(cfg); err == nil {
+		t.Fatal("settings changed while reading credentials")
+	}
+	e.config = cfg
 	for _, user := range []string{"", "first last", "name:pass", "x\x00y"} {
 		cfg["selfHostedUsername"] = user
 		if _, err := backendFromConfig(cfg); err == nil {

@@ -39,6 +39,15 @@ func newSelfHostedClient(cfg map[string]any) (*selfHostedClient, error) {
 	if pass == "" {
 		return nil, errors.New("请填写自托管密码")
 	}
+	// Settings and secrets are read separately. A concurrent settings change
+	// must not send the new password to a previously selected server.
+	current, err := sdkGetConfig()
+	if err != nil {
+		return nil, err
+	}
+	if strCfg(current, "provider") != "selfhosted" || strings.ToLower(strCfg(current, "selfHostedDomain")) != host || strCfg(current, "selfHostedUsername") != user {
+		return nil, errors.New("自托管配置已更改，请重试")
+	}
 	dav, err := newWebDAVClient("https://"+host+"/dav/", user, pass, "ArcMD", false)
 	if err != nil {
 		return nil, err

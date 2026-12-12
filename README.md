@@ -14,7 +14,7 @@ Official plugin marketplace and WASM (`GOOS=wasip1 GOARCH=wasm`) plugins for [Ar
 
 In **云端同步 → 同步方式 → 自托管**, enter the domain (e.g. `sync.example.com` or `sync.example.com:8443`), username and password. The plugin connects to `https://<domain>/dav/` with HTTP Basic authentication and stores spaces under `ArcMD/`. Use a trusted HTTPS reverse proxy that forwards WebDAV methods and the Authorization header. For a custom URL or root directory, use the WebDAV option.
 
-Check the selected spaces on each device before syncing. On a new device, use the existing remote space picker to pull your spaces. Older ArcMD versions may require manual space selection and may not refresh the remote list for this mode. The same server also works in WebDAV mode with the URL and root above.
+Check the selected spaces on each device before syncing. On a new device, use the existing remote space picker to pull your spaces. On older ArcMD versions without support for separate space selections and credential resets, use WebDAV mode with the same URL and root instead. Clear saved credentials before changing servers.
 
 ## Release Architecture
 
