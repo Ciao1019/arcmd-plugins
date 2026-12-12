@@ -658,5 +658,19 @@ func parseS3Error(status int, body []byte, headers map[string]string) error {
 		}
 		return fmt.Errorf("S3 重定向 %d，请检查 Region、Endpoint 或 Path-Style 设置", status)
 	}
-	return fmt.Errorf("S3 HTTP %d", status)
+	reqID := strings.TrimSpace(headerIgnoreCase(headers, "x-oss-request-id"))
+	if reqID == "" {
+		reqID = strings.TrimSpace(headerIgnoreCase(headers, "x-amz-request-id"))
+	}
+	summary := summarizeErrorBody(body)
+	switch {
+	case summary != "" && reqID != "":
+		return fmt.Errorf("S3 HTTP %d (%s, RequestID: %s)", status, summary, reqID)
+	case summary != "":
+		return fmt.Errorf("S3 HTTP %d: %s", status, summary)
+	case reqID != "":
+		return fmt.Errorf("S3 HTTP %d (RequestID: %s)", status, reqID)
+	default:
+		return fmt.Errorf("S3 HTTP %d", status)
+	}
 }

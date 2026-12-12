@@ -128,10 +128,10 @@ func (c *webdavClient) Test() error {
 		return err
 	}
 	if resp.Status == http.StatusUnauthorized || resp.Status == http.StatusForbidden {
-		return fmt.Errorf("WebDAV 认证失败 (%d)，请检查用户名与应用密码", resp.Status)
+		return davStatusError("WebDAV 认证失败，请检查用户名与应用密码", resp)
 	}
 	if resp.Status != http.StatusMultiStatus && resp.Status != http.StatusOK {
-		return fmt.Errorf("WebDAV 连接失败 (HTTP %d)", resp.Status)
+		return davStatusError("WebDAV 连接失败", resp)
 	}
 	var ms davMultistatus
 	if err := xml.Unmarshal(resp.Body, &ms); err != nil {
@@ -187,10 +187,10 @@ func (c *webdavClient) ListSpaces() ([]string, error) {
 		return nil, c.Test()
 	}
 	if resp.Status == http.StatusUnauthorized || resp.Status == http.StatusForbidden {
-		return nil, fmt.Errorf("WebDAV 认证或权限失败 (HTTP %d)", resp.Status)
+		return nil, davStatusError("WebDAV 认证或权限失败", resp)
 	}
 	if resp.Status != http.StatusMultiStatus && resp.Status != http.StatusOK {
-		return nil, fmt.Errorf("WebDAV PROPFIND 失败 (HTTP %d)", resp.Status)
+		return nil, davStatusError("WebDAV PROPFIND 失败", resp)
 	}
 	var ms davMultistatus
 	if err := xml.Unmarshal(resp.Body, &ms); err != nil {
@@ -255,10 +255,10 @@ func (c *webdavClient) List(prefix string) ([]RemoteObject, error) {
 			continue
 		}
 		if resp.Status == http.StatusUnauthorized || resp.Status == http.StatusForbidden {
-			return nil, fmt.Errorf("WebDAV 认证或权限失败 (HTTP %d)", resp.Status)
+			return nil, davStatusError("WebDAV 认证或权限失败", resp)
 		}
 		if resp.Status != http.StatusMultiStatus && resp.Status != http.StatusOK {
-			return nil, fmt.Errorf("WebDAV PROPFIND 失败 (HTTP %d)", resp.Status)
+			return nil, davStatusError("WebDAV PROPFIND 失败", resp)
 		}
 
 		var ms davMultistatus
@@ -407,14 +407,14 @@ func (c *webdavClient) ensureDir(prefix, relDir string) error {
 			continue
 		}
 		if resp.Status != http.StatusNotFound {
-			return fmt.Errorf("检查 WebDAV 目录 %s 失败 (HTTP %d)", cur, resp.Status)
+			return davStatusError(fmt.Sprintf("检查 WebDAV 目录 %s 失败", cur), resp)
 		}
 		mkResp, err := c.do("MKCOL", dirURL, nil, nil)
 		if err != nil {
 			return err
 		}
 		if (mkResp.Status < 200 || mkResp.Status >= 300) && mkResp.Status != http.StatusMethodNotAllowed {
-			return fmt.Errorf("创建 WebDAV 目录 %s 失败 (HTTP %d)", cur, mkResp.Status)
+			return davStatusError(fmt.Sprintf("创建 WebDAV 目录 %s 失败", cur), mkResp)
 		}
 		c.knownDirs[cur] = true
 	}
@@ -429,12 +429,19 @@ func (c *webdavClient) Get(prefix, rel string) ([]byte, RemoteObject, error) {
 	return parseDAVGetResponse(rel, resp)
 }
 
+func davStatusError(prefix string, resp httpResponse) error {
+	if summary := summarizeErrorBody(resp.Body); summary != "" {
+		return fmt.Errorf("%s (HTTP %d): %s", prefix, resp.Status, summary)
+	}
+	return fmt.Errorf("%s (HTTP %d)", prefix, resp.Status)
+}
+
 func parseDAVGetResponse(rel string, resp httpResponse) ([]byte, RemoteObject, error) {
-	if resp.Status == http.StatusNotFound {
+	if resp.Status == http.StatusNotFound || (rel == remoteSpacesIndexPath && resp.Status == http.StatusConflict) {
 		return nil, RemoteObject{}, fmt.Errorf("%w: WebDAV 下载 %s 失败 (HTTP %d)", errRemoteNotFound, rel, resp.Status)
 	}
 	if resp.Status != http.StatusOK {
-		return nil, RemoteObject{}, fmt.Errorf("WebDAV 下载 %s 失败 (HTTP %d)", rel, resp.Status)
+		return nil, RemoteObject{}, davStatusError(fmt.Sprintf("WebDAV 下载 %s 失败", rel), resp)
 	}
 	if enc := strings.TrimSpace(headerIgnoreCase(resp.Headers, "Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
 		return nil, RemoteObject{}, fmt.Errorf("WebDAV 下载 %s 返回了未请求的内容编码 %q", rel, enc)
@@ -581,7 +588,7 @@ func (c *webdavClient) Put(prefix, rel string, data []byte) (RemoteObject, error
 
 func (c *webdavClient) parseDAVPutResponse(target, rel string, size int64, resp httpResponse) (RemoteObject, error) {
 	if resp.Status < 200 || resp.Status >= 300 {
-		return RemoteObject{}, fmt.Errorf("WebDAV 上传 %s 失败 (HTTP %d)", rel, resp.Status)
+		return RemoteObject{}, davStatusError(fmt.Sprintf("WebDAV 上传 %s 失败", rel), resp)
 	}
 	etag := cleanETag(headerIgnoreCase(resp.Headers, "ETag"))
 	var modUnix int64
@@ -688,7 +695,7 @@ func (c *webdavClient) Delete(prefix, rel string) error {
 		return nil
 	}
 	if resp.Status < 200 || resp.Status >= 300 {
-		return fmt.Errorf("WebDAV 删除 %s 失败 (HTTP %d)", rel, resp.Status)
+		return davStatusError(fmt.Sprintf("WebDAV 删除 %s 失败", rel), resp)
 	}
 	return nil
 }
