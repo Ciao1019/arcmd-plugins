@@ -103,6 +103,9 @@ func TestRemoteSpaceIndexWritePreconditions(t *testing.T) {
 					if req.Method == "PROPFIND" {
 						return encodeTestFrame(hostReply{OK: true, Status: http.StatusMultiStatus}, nil)
 					}
+					if req.Method == "GET" {
+						return encodeTestFrame(hostReply{OK: true, Status: http.StatusOK, Headers: map[string]string{"ETag": `"other"`}}, []byte(`{"version":1,"spaces":{"Other":{"name":"Other"}}}`))
+					}
 					if req.Method != "PUT" || etag == "" && req.Headers["If-None-Match"] != "*" || etag != "" && req.Headers["If-Match"] != `"abc"` {
 						t.Fatalf("missing conditional header for %q: method %s", etag, req.Method)
 					}

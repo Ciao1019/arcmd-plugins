@@ -362,7 +362,7 @@ func loadRemoteSpacesIndex(backend RemoteBackend) (remoteSpacesIndex, *indexRevi
 		return remoteSpacesIndex{}, nil, errors.New("不支持的远端空间索引格式")
 	}
 	idx.Version = 1
-	return idx, &indexRevision{etag: meta.ETag, contentHash: sha256HexBytes(data)}, nil
+	return idx, &indexRevision{etag: meta.ETag, rawETag: meta.RawETag, contentHash: sha256HexBytes(data)}, nil
 }
 
 func listRemoteSpaces(backend RemoteBackend) ([]remoteSpaceEntry, error) {
@@ -444,9 +444,11 @@ func publishRemoteSpacesIndex(backend RemoteBackend, synced []spaceInfo, prefixe
 		}
 		changes = append(changes, change)
 	}
+	var lastErr error
 	for range 4 {
 		err := updateRemoteSpacesIndex(backend, changes)
 		if errors.Is(err, errIndexChanged) {
+			lastErr = err
 			continue
 		}
 		if err != nil {
@@ -465,6 +467,9 @@ func publishRemoteSpacesIndex(backend RemoteBackend, synced []spaceInfo, prefixe
 			}
 		}
 		return nil
+	}
+	if lastErr != nil {
+		return lastErr
 	}
 	return errIndexChanged
 }

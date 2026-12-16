@@ -1,0 +1,251 @@
+package main
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDAVPutSpacesIndexJianguoyunCompatibility(t *testing.T) {
+	const original = `{"version":1,"spaces":{"Android":{"name":"Android"}}}`
+	const updated = `{"version":1,"spaces":{"Android":{"name":"Android"},"Desktop":{"name":"Desktop"}}}`
+	const concurrent = `{"version":1,"spaces":{"Android":{"name":"Android"},"Other":{"name":"Other"}}}`
+
+	t.Run("unquoted ETag sent verbatim in If-Match", func(t *testing.T) {
+		c := testDAV(t, "https://dav.jianguoyun.com/dav", "ArcMD")
+		c.sleep = func(time.Duration) {}
+		c.knownDirs["ArcMD"] = true
+		c.knownDirs["ArcMD/.arcmd-sync"] = true
+		env := newMockHostEnv()
+		env.attach(t)
+		var gotIfMatch string
+		env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
+			switch req.Method {
+			case http.MethodGet:
+				return hostReply{OK: true, Status: http.StatusOK, Headers: map[string]string{"ETag": "1a2b3c4d"}}, []byte(original), nil
+			case http.MethodPut:
+				gotIfMatch = req.Headers["If-Match"]
+				if gotIfMatch != "1a2b3c4d" {
+					return hostReply{OK: true, Status: http.StatusPreconditionFailed}, []byte("etag mismatch"), nil
+				}
+				return hostReply{OK: true, Status: http.StatusNoContent}, nil, nil
+			default:
+				t.Fatalf("unexpected %s", req.Method)
+				return hostReply{}, nil, nil
+			}
+		}
+		_, rev, err := loadRemoteSpacesIndex(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.PutSpacesIndex([]byte(updated), rev); err != nil {
+			t.Fatalf("PutSpacesIndex failed: %v", err)
+		}
+		if gotIfMatch != "1a2b3c4d" {
+			t.Fatalf("If-Match = %q, want unquoted 1a2b3c4d", gotIfMatch)
+		}
+	})
+
+	t.Run("server rejects If-Match and LOCK while index unchanged falls back to verified PUT", func(t *testing.T) {
+		for _, rejectStatus := range []int{http.StatusPreconditionFailed, http.StatusConflict} {
+			c := testDAV(t, "https://dav.jianguoyun.com/dav", "ArcMD")
+			c.sleep = func(time.Duration) {}
+			c.knownDirs["ArcMD"] = true
+			c.knownDirs["ArcMD/.arcmd-sync"] = true
+			env := newMockHostEnv()
+			env.attach(t)
+			putCount := 0
+			unconditionalPut := false
+			env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
+				switch req.Method {
+				case http.MethodGet:
+					return hostReply{OK: true, Status: http.StatusOK, Headers: map[string]string{"ETag": `"v1"`}}, []byte(original), nil
+				case "LOCK":
+					return hostReply{OK: true, Status: http.StatusMethodNotAllowed}, []byte("LOCK not supported"), nil
+				case http.MethodPut:
+					putCount++
+					if req.Headers["If-Match"] != "" {
+						return hostReply{OK: true, Status: rejectStatus}, []byte("conditional put unsupported"), nil
+					}
+					unconditionalPut = true
+					if string(body) != updated {
+						t.Fatalf("unexpected body %q", string(body))
+					}
+					return hostReply{OK: true, Status: http.StatusNoContent}, nil, nil
+				default:
+					t.Fatalf("unexpected %s", req.Method)
+					return hostReply{}, nil, nil
+				}
+			}
+			_, rev, err := loadRemoteSpacesIndex(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.PutSpacesIndex([]byte(updated), rev); err != nil {
+				t.Fatalf("status %d: PutSpacesIndex failed: %v", rejectStatus, err)
+			}
+			if !unconditionalPut || putCount < 2 {
+				t.Fatalf("status %d: unconditionalPut=%v putCount=%d", rejectStatus, unconditionalPut, putCount)
+			}
+		}
+	})
+
+	t.Run("concurrent modification still returns errIndexChanged with HTTP details", func(t *testing.T) {
+		c := testDAV(t, "https://dav.jianguoyun.com/dav", "ArcMD")
+		c.sleep = func(time.Duration) {}
+		c.knownDirs["ArcMD"] = true
+		c.knownDirs["ArcMD/.arcmd-sync"] = true
+		env := newMockHostEnv()
+		env.attach(t)
+		gets := 0
+		env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
+			switch req.Method {
+			case http.MethodGet:
+				gets++
+				if gets == 1 {
+					return hostReply{OK: true, Status: http.StatusOK, Headers: map[string]string{"ETag": `"v1"`}}, []byte(original), nil
+				}
+				return hostReply{OK: true, Status: http.StatusOK, Headers: map[string]string{"ETag": `"v2"`}}, []byte(concurrent), nil
+			case http.MethodPut:
+				if req.Headers["If-Match"] == "" {
+					t.Fatal("overwrote concurrently changed index unconditionally")
+				}
+				return hostReply{OK: true, Status: http.StatusPreconditionFailed}, []byte("etag changed on server"), nil
+			default:
+				t.Fatalf("unexpected %s", req.Method)
+				return hostReply{}, nil, nil
+			}
+		}
+		_, rev, err := loadRemoteSpacesIndex(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = c.PutSpacesIndex([]byte(updated), rev)
+		if !errors.Is(err, errIndexChanged) {
+			t.Fatalf("err = %v, want errIndexChanged", err)
+		}
+		if !strings.Contains(err.Error(), "HTTP 412") || !strings.Contains(err.Error(), "etag changed on server") {
+			t.Fatalf("expected HTTP status and summary in error, got %q", err.Error())
+		}
+	})
+
+	t.Run("server rejects If-None-Match on first creation while index is still absent", func(t *testing.T) {
+		c := testDAV(t, "https://dav.jianguoyun.com/dav", "ArcMD")
+		c.sleep = func(time.Duration) {}
+		c.knownDirs["ArcMD"] = true
+		c.knownDirs["ArcMD/.arcmd-sync"] = true
+		env := newMockHostEnv()
+		env.attach(t)
+		unconditionalPut := false
+		env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
+			switch req.Method {
+			case http.MethodGet:
+				return hostReply{OK: true, Status: http.StatusConflict}, []byte("parent missing"), nil
+			case http.MethodPut:
+				if req.Headers["If-None-Match"] == "*" {
+					return hostReply{OK: true, Status: http.StatusPreconditionFailed}, []byte("If-None-Match unsupported"), nil
+				}
+				unconditionalPut = true
+				return hostReply{OK: true, Status: http.StatusCreated}, nil, nil
+			default:
+				t.Fatalf("unexpected %s", req.Method)
+				return hostReply{}, nil, nil
+			}
+		}
+		if err := c.PutSpacesIndex([]byte(updated), nil); err != nil {
+			t.Fatalf("PutSpacesIndex failed: %v", err)
+		}
+		if !unconditionalPut {
+			t.Fatal("expected fallback unconditional PUT when index was still absent")
+		}
+	})
+}
+
+func TestDAVRateLimitRetryAndBatchChunking(t *testing.T) {
+	c := testDAV(t, "https://dav.jianguoyun.com/dav", "ArcMD")
+	var slept []time.Duration
+	c.sleep = func(d time.Duration) { slept = append(slept, d) }
+	env := newMockHostEnv()
+	env.attach(t)
+
+	attempts := 0
+	env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
+		attempts++
+		if attempts == 1 {
+			return hostReply{OK: true, Status: http.StatusTooManyRequests, Headers: map[string]string{"Retry-After": "2"}}, []byte("rate limited"), nil
+		}
+		if attempts == 2 {
+			return hostReply{OK: true, Status: http.StatusServiceUnavailable}, []byte("busy"), nil
+		}
+		return hostReply{OK: true, Status: http.StatusOK, Headers: map[string]string{"ETag": `"ok"`}}, []byte("hello"), nil
+	}
+	data, meta, err := c.Get("Work", "note.md")
+	if err != nil || string(data) != "hello" || meta.ETag != "ok" {
+		t.Fatalf("Get after retry: data=%q meta=%+v err=%v", data, meta, err)
+	}
+	if len(slept) != 2 || slept[0] != 2*time.Second || slept[1] != davRetryBackoffs[1] {
+		t.Fatalf("unexpected retry sleeps: %v", slept)
+	}
+
+	// Verify GetBatch retries individual 503 responses and returns all items.
+	slept = nil
+	seen := map[string]int{}
+	env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
+		seen[req.URL]++
+		if strings.HasSuffix(req.URL, "/b.md") && seen[req.URL] == 1 {
+			return hostReply{OK: true, Status: http.StatusServiceUnavailable}, []byte("rate limit"), nil
+		}
+		return hostReply{OK: true, Status: http.StatusOK}, []byte("ok:" + req.URL[strings.LastIndex(req.URL, "/")+1:]), nil
+	}
+	res, err := c.GetBatch("Work", []string{"a.md", "b.md", "c.md", "d.md"})
+	if err != nil || len(res) != 4 {
+		t.Fatalf("GetBatch: len=%d err=%v", len(res), err)
+	}
+	for i, name := range []string{"a.md", "b.md", "c.md", "d.md"} {
+		if res[i].Err != nil || string(res[i].Data) != "ok:"+name {
+			t.Fatalf("GetBatch[%d]: data=%q err=%v", i, res[i].Data, res[i].Err)
+		}
+	}
+	if len(slept) == 0 {
+		t.Fatal("expected backoff sleep on batch 503 retry")
+	}
+}
+
+func TestDAV409MissingDirectoryCompatibility(t *testing.T) {
+	c := testDAV(t, "https://dav.jianguoyun.com/dav", "ArcMD")
+	c.sleep = func(time.Duration) {}
+	env := newMockHostEnv()
+	env.attach(t)
+
+	mkcolCalled := 0
+	env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
+		switch req.Method {
+		case "PROPFIND":
+			if req.URL == "https://dav.jianguoyun.com/dav/" {
+				return hostReply{OK: true, Status: http.StatusMultiStatus}, []byte(davOpen + davClose), nil
+			}
+			return hostReply{OK: true, Status: http.StatusConflict}, []byte("missing parent"), nil
+		case "MKCOL":
+			mkcolCalled++
+			return hostReply{OK: true, Status: http.StatusCreated}, nil, nil
+		default:
+			t.Fatalf("unexpected %s %s", req.Method, req.URL)
+			return hostReply{}, nil, nil
+		}
+	}
+
+	if spaces, err := c.ListSpaces(); err != nil || len(spaces) != 0 {
+		t.Fatalf("ListSpaces on 409 root: spaces=%v err=%v", spaces, err)
+	}
+	if objs, err := c.List("Work"); err != nil || len(objs) != 0 {
+		t.Fatalf("List on 409 space: objs=%v err=%v", objs, err)
+	}
+	if err := c.ensureDir("Work", "sub"); err != nil {
+		t.Fatalf("ensureDir on 409 parent: %v", err)
+	}
+	if mkcolCalled != 3 {
+		t.Fatalf("mkcolCalled = %d, want 3 (ArcMD, Work, sub)", mkcolCalled)
+	}
+}

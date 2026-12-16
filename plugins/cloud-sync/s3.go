@@ -26,6 +26,7 @@ type s3Client struct {
 	pathStyle     bool
 	allowInsecure bool
 	now           func() time.Time
+	sleep         func(time.Duration)
 }
 
 func newS3Client(endpoint, region, bucket, accessKey, secretKey, prefix string, pathStyle, allowInsecure bool) (*s3Client, error) {
@@ -64,6 +65,7 @@ func newS3Client(endpoint, region, bucket, accessKey, secretKey, prefix string, 
 		pathStyle:     pathStyle,
 		allowInsecure: allowInsecure,
 		now:           time.Now,
+		sleep:         time.Sleep,
 	}, nil
 }
 
@@ -256,6 +258,14 @@ func (c *s3Client) listOnce(fullPrefix, delimiter, continuationToken string, max
 		q["continuation-token"] = continuationToken
 	}
 	resp, err := c.do(http.MethodGet, "", q, nil, nil)
+	// Retry only this read-only page, keeping its prefix and continuation token.
+	for _, delay := range [...]time.Duration{2 * time.Second, 4 * time.Second} {
+		if !isRetryableLookupError(err) {
+			break
+		}
+		c.sleep(delay)
+		resp, err = c.do(http.MethodGet, "", q, nil, nil)
+	}
 	if err != nil {
 		return s3ListBucketResult{}, err
 	}
@@ -267,6 +277,17 @@ func (c *s3Client) listOnce(fullPrefix, delimiter, continuationToken string, max
 		return s3ListBucketResult{}, fmt.Errorf("解析 S3 列表响应失败: %w", err)
 	}
 	return parsed, nil
+}
+
+func isRetryableLookupError(err error) bool {
+	// The WASM bridge preserves the host error code but serializes net.DNSError as text.
+	var he *hostError
+	if !errors.As(err, &he) || he.Code != "network_error" {
+		return false
+	}
+	s := he.Message
+	return (strings.HasPrefix(s, "lookup ") || strings.Contains(s, ": lookup ")) &&
+		(strings.HasSuffix(s, ": no such host") || strings.HasSuffix(s, ": server misbehaving") || strings.HasSuffix(s, ": i/o timeout"))
 }
 
 func (c *s3Client) Get(prefix, rel string) ([]byte, RemoteObject, error) {

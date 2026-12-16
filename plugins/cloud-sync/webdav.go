@@ -21,6 +21,7 @@ type webdavClient struct {
 	allowInsecure bool
 	knownDirs     map[string]bool
 	now           func() time.Time
+	sleep         func(time.Duration)
 }
 
 func newWebDAVClient(rawURL, username, password, root string, allowInsecure bool) (*webdavClient, error) {
@@ -48,6 +49,7 @@ func newWebDAVClient(rawURL, username, password, root string, allowInsecure bool
 		allowInsecure: allowInsecure,
 		knownDirs:     map[string]bool{},
 		now:           time.Now,
+		sleep:         time.Sleep,
 	}, nil
 }
 
@@ -76,8 +78,57 @@ func (c *webdavClient) request(method, target string, headers map[string]string,
 	return httpBatchRequest{Method: method, URL: target, Headers: out, Body: body, AllowInsecureHTTP: c.allowInsecure, NoRedirect: true}
 }
 
+const (
+	davBatchChunkSize = 3
+	davMaxRetryDelay  = 15 * time.Second
+	davMinRetryDelay  = 500 * time.Millisecond
+)
+
+var davRetryBackoffs = [...]time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
+
+func isRetryableDAVStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable
+}
+
+func (c *webdavClient) retryDelay(resp httpResponse, attempt int) time.Duration {
+	if ra := strings.TrimSpace(headerIgnoreCase(resp.Headers, "Retry-After")); ra != "" {
+		if secs, err := strconv.Atoi(ra); err == nil {
+			d := time.Duration(secs) * time.Second
+			if d < davMinRetryDelay {
+				return davMinRetryDelay
+			}
+			if d > davMaxRetryDelay {
+				return davMaxRetryDelay
+			}
+			return d
+		}
+		if t, err := http.ParseTime(ra); err == nil {
+			d := t.Sub(c.now())
+			if d < davMinRetryDelay {
+				return davMinRetryDelay
+			}
+			if d > davMaxRetryDelay {
+				return davMaxRetryDelay
+			}
+			return d
+		}
+	}
+	if attempt >= 0 && attempt < len(davRetryBackoffs) {
+		return davRetryBackoffs[attempt]
+	}
+	return davRetryBackoffs[len(davRetryBackoffs)-1]
+}
+
 func (c *webdavClient) do(method, target string, headers map[string]string, body []byte) (httpResponse, error) {
-	return sdkDoHTTP(c.request(method, target, headers, body))
+	req := c.request(method, target, headers, body)
+	resp, err := sdkDoHTTP(req)
+	for attempt := 0; err == nil && isRetryableDAVStatus(resp.Status) && attempt < len(davRetryBackoffs); attempt++ {
+		if c.sleep != nil {
+			c.sleep(c.retryDelay(resp, attempt))
+		}
+		resp, err = sdkDoHTTP(req)
+	}
+	return resp, err
 }
 
 func (c *webdavClient) urlFor(parts ...string) string {
@@ -182,8 +233,9 @@ func (c *webdavClient) ListSpaces() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if resp.Status == http.StatusNotFound {
-		// A new sync root may be absent; the configured DAV endpoint must exist.
+	if resp.Status == http.StatusNotFound || resp.Status == http.StatusConflict {
+		// A new sync root may be absent (Jianguoyun returns 409 for missing parent);
+		// the configured DAV endpoint must exist.
 		return nil, c.Test()
 	}
 	if resp.Status == http.StatusUnauthorized || resp.Status == http.StatusForbidden {
@@ -248,7 +300,7 @@ func (c *webdavClient) List(prefix string) ([]RemoteObject, error) {
 		if err != nil {
 			return nil, err
 		}
-		if resp.Status == http.StatusNotFound {
+		if resp.Status == http.StatusNotFound || resp.Status == http.StatusConflict {
 			if dirRel == "" {
 				return nil, c.Test() // Space directory may not have been created yet.
 			}
@@ -406,7 +458,7 @@ func (c *webdavClient) ensureDir(prefix, relDir string) error {
 			c.knownDirs[cur] = true
 			continue
 		}
-		if resp.Status != http.StatusNotFound {
+		if resp.Status != http.StatusNotFound && resp.Status != http.StatusConflict {
 			return davStatusError(fmt.Sprintf("检查 WebDAV 目录 %s 失败", cur), resp)
 		}
 		mkResp, err := c.do("MKCOL", dirURL, nil, nil)
@@ -452,10 +504,12 @@ func parseDAVGetResponse(rel string, resp httpResponse) ([]byte, RemoteObject, e
 			modUnix = t.Unix()
 		}
 	}
+	rawETag := strings.TrimSpace(headerIgnoreCase(resp.Headers, "ETag"))
 	return resp.Body, RemoteObject{
 		Path:        rel,
 		Size:        int64(len(resp.Body)),
-		ETag:        cleanETag(headerIgnoreCase(resp.Headers, "ETag")),
+		ETag:        cleanETag(rawETag),
+		RawETag:     rawETag,
 		ModTimeUnix: modUnix,
 	}, nil
 }
@@ -464,22 +518,42 @@ func (c *webdavClient) GetBatch(prefix string, rels []string) ([]RemoteGetResult
 	if len(rels) == 0 {
 		return nil, nil
 	}
-	reqs := make([]httpBatchRequest, len(rels))
-	for i, rel := range rels {
-		reqs[i] = c.request(http.MethodGet, c.urlFor(c.root, prefix, rel), nil, nil)
-	}
-	resps, err := sdkDoHTTPBatch(reqs)
-	if err != nil {
-		return nil, err
-	}
 	out := make([]RemoteGetResult, len(rels))
-	for i, r := range resps {
-		if r.Err != nil {
-			out[i] = RemoteGetResult{Err: r.Err}
-			continue
+	for start := 0; start < len(rels); start += davBatchChunkSize {
+		end := start + davBatchChunkSize
+		if end > len(rels) {
+			end = len(rels)
 		}
-		data, meta, perr := parseDAVGetResponse(rels[i], r.Resp)
-		out[i] = RemoteGetResult{Data: data, Meta: meta, Err: perr}
+		chunk := rels[start:end]
+		reqs := make([]httpBatchRequest, len(chunk))
+		for i, rel := range chunk {
+			reqs[i] = c.request(http.MethodGet, c.urlFor(c.root, prefix, rel), nil, nil)
+		}
+		resps, err := sdkDoHTTPBatch(reqs)
+		if err != nil {
+			return nil, err
+		}
+		for i, r := range resps {
+			idx := start + i
+			if r.Err != nil {
+				out[idx] = RemoteGetResult{Err: r.Err}
+				continue
+			}
+			resp := r.Resp
+			if isRetryableDAVStatus(resp.Status) {
+				if c.sleep != nil {
+					c.sleep(c.retryDelay(resp, 0))
+				}
+				retryResp, rerr := c.do(http.MethodGet, reqs[i].URL, nil, nil)
+				if rerr != nil {
+					out[idx] = RemoteGetResult{Err: rerr}
+					continue
+				}
+				resp = retryResp
+			}
+			data, meta, perr := parseDAVGetResponse(chunk[i], resp)
+			out[idx] = RemoteGetResult{Data: data, Meta: meta, Err: perr}
+		}
 	}
 	return out, nil
 }
@@ -491,12 +565,22 @@ func (c *webdavClient) PutSpacesIndex(data []byte, previous *indexRevision) erro
 	target := c.urlFor(c.root, remoteSpacesIndexPath)
 	headers, err := indexPutHeaders(previous)
 	if err == nil {
-		return indexPutResult(c.do(http.MethodPut, target, headers, data))
+		resp, err := c.do(http.MethodPut, target, headers, data)
+		if err != nil {
+			return err
+		}
+		if resp.Status >= 200 && resp.Status < 300 {
+			return nil
+		}
+		if resp.Status == http.StatusPreconditionFailed || resp.Status == http.StatusConflict {
+			return c.handleConditionalIndexRejection(target, data, previous, headers, resp)
+		}
+		return indexPutResult(resp, nil)
 	}
 	// A DAV server may expose its strong validator only through PROPFIND.
 	// Bind that validator to the exact bytes we merged before using it in a PUT.
 	if meta, ok := c.statFile(target); ok {
-		if headers, err = indexPutHeaders(&indexRevision{etag: meta.ETag}); err == nil {
+		if headers, err = indexPutHeaders(&indexRevision{etag: meta.ETag, rawETag: meta.RawETag}); err == nil {
 			readHeaders := map[string]string{"If-Match": headers["If-Match"]}
 			preconditionFailed, err := c.verifyIndexContents(target, readHeaders, previous.contentHash)
 			if err == nil {
@@ -510,6 +594,102 @@ func (c *webdavClient) PutSpacesIndex(data []byte, previous *indexRevision) erro
 		}
 	}
 	return c.putLockedIndex(target, data, previous.contentHash)
+}
+
+// handleConditionalIndexRejection distinguishes a real concurrent write from a
+// WebDAV server (such as Jianguoyun) that rejects If-Match / If-None-Match or
+// expects a different ETag quoting style.
+func (c *webdavClient) handleConditionalIndexRejection(target string, data []byte, previous *indexRevision, sentHeaders map[string]string, origResp httpResponse) error {
+	origErr := indexPutResult(origResp, nil)
+	if previous == nil {
+		// Re-check whether another device actually created the index.
+		getResp, getErr := c.do(http.MethodGet, target, nil, nil)
+		if getErr != nil {
+			return origErr
+		}
+		if getResp.Status == http.StatusNotFound || getResp.Status == http.StatusConflict {
+			// Server rejected If-None-Match: * even though the file is absent.
+			return indexPutResult(c.do(http.MethodPut, target, map[string]string{
+				"Content-Type": mimeForPath(remoteSpacesIndexPath),
+			}, data))
+		}
+		return origErr
+	}
+	if previous.contentHash == "" {
+		return origErr
+	}
+
+	unchanged, err := c.checkIndexUnchanged(target, previous)
+	if err != nil {
+		return err
+	}
+	if !unchanged {
+		return origErr
+	}
+
+	// The remote file has not changed; try alternate ETag quoting (quoted vs unquoted).
+	if alt := previous.alternateIfMatchValue(sentHeaders["If-Match"]); alt != "" {
+		altResp, altErr := c.do(http.MethodPut, target, map[string]string{
+			"Content-Type": mimeForPath(remoteSpacesIndexPath),
+			"If-Match":     alt,
+		}, data)
+		if altErr != nil {
+			return altErr
+		}
+		if altResp.Status >= 200 && altResp.Status < 300 {
+			return nil
+		}
+		if altResp.Status != http.StatusPreconditionFailed && altResp.Status != http.StatusConflict {
+			return indexPutResult(altResp, nil)
+		}
+	}
+
+	// Server rejected If-Match on PUT even though the file is unchanged.
+	// Try an exclusive DAV write lock first.
+	lockErr := c.putLockedIndex(target, data, previous.contentHash)
+	if lockErr == nil {
+		return nil
+	}
+	if errors.Is(lockErr, errIndexChanged) {
+		// Re-verify whether the file actually changed vs LOCK rejecting If-Match: *.
+		stillUnchanged, verr := c.checkIndexUnchanged(target, previous)
+		if verr != nil {
+			return verr
+		}
+		if !stillUnchanged {
+			return lockErr
+		}
+	}
+
+	// Neither If-Match nor DAV LOCK is accepted by this server. Verify one last
+	// time that the remote bytes match what we merged, then write unconditionally.
+	if _, verr := c.verifyIndexContents(target, nil, previous.contentHash); verr != nil {
+		return verr
+	}
+	return indexPutResult(c.do(http.MethodPut, target, map[string]string{
+		"Content-Type": mimeForPath(remoteSpacesIndexPath),
+	}, data))
+}
+
+func (c *webdavClient) checkIndexUnchanged(target string, previous *indexRevision) (bool, error) {
+	resp, err := c.do(http.MethodGet, target, nil, nil)
+	if err != nil {
+		return false, err
+	}
+	if resp.Status == http.StatusNotFound || resp.Status == http.StatusConflict {
+		return false, nil
+	}
+	curData, curMeta, err := parseDAVGetResponse(remoteSpacesIndexPath, resp)
+	if err != nil {
+		return false, err
+	}
+	if sha256HexBytes(curData) != previous.contentHash {
+		return false, nil
+	}
+	if curMeta.ETag != "" && previous.etag != "" && etagValue(curMeta.ETag) != etagValue(previous.etag) {
+		return false, nil
+	}
+	return true, nil
 }
 
 func (c *webdavClient) verifyIndexContents(target string, headers map[string]string, expectedHash string) (bool, error) {
@@ -642,18 +822,36 @@ func (c *webdavClient) PutBatch(prefix string, items []RemotePutItem) ([]RemoteP
 	if len(reqs) == 0 {
 		return out, nil
 	}
-	resps, err := sdkDoHTTPBatch(reqs)
-	if err != nil {
-		return nil, err
-	}
-	for j, r := range resps {
-		i := reqIdx[j]
-		if r.Err != nil {
-			out[i] = RemotePutResult{Err: r.Err}
-			continue
+	for start := 0; start < len(reqs); start += davBatchChunkSize {
+		end := start + davBatchChunkSize
+		if end > len(reqs) {
+			end = len(reqs)
 		}
-		meta, perr := c.parseDAVPutResponse(targets[i], items[i].Rel, int64(len(items[i].Data)), r.Resp)
-		out[i] = RemotePutResult{Meta: meta, Err: perr}
+		resps, err := sdkDoHTTPBatch(reqs[start:end])
+		if err != nil {
+			return nil, err
+		}
+		for j, r := range resps {
+			i := reqIdx[start+j]
+			if r.Err != nil {
+				out[i] = RemotePutResult{Err: r.Err}
+				continue
+			}
+			resp := r.Resp
+			if isRetryableDAVStatus(resp.Status) {
+				if c.sleep != nil {
+					c.sleep(c.retryDelay(resp, 0))
+				}
+				retryResp, rerr := c.do(http.MethodPut, targets[i], map[string]string{"Content-Type": mimeForPath(items[i].Rel)}, items[i].Data)
+				if rerr != nil {
+					out[i] = RemotePutResult{Err: rerr}
+					continue
+				}
+				resp = retryResp
+			}
+			meta, perr := c.parseDAVPutResponse(targets[i], items[i].Rel, int64(len(items[i].Data)), resp)
+			out[i] = RemotePutResult{Meta: meta, Err: perr}
+		}
 	}
 	return out, nil
 }
@@ -680,8 +878,10 @@ func (c *webdavClient) statFile(target string) (RemoteObject, bool) {
 			modUnix = t.Unix()
 		}
 	}
+	rawETag := strings.TrimSpace(prop.ETag)
 	return RemoteObject{
-		ETag:        cleanETag(prop.ETag),
+		ETag:        cleanETag(rawETag),
+		RawETag:     rawETag,
 		ModTimeUnix: modUnix,
 	}, true
 }

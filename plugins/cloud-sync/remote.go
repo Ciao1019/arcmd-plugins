@@ -17,6 +17,7 @@ type RemoteObject struct {
 	Path        string `json:"path"`
 	Size        int64  `json:"size"`
 	ETag        string `json:"etag,omitempty"`
+	RawETag     string `json:"-"`
 	ModTimeUnix int64  `json:"modTimeUnix,omitempty"`
 }
 
@@ -55,6 +56,7 @@ type RemoteBackend interface {
 
 type indexRevision struct {
 	etag        string
+	rawETag     string
 	contentHash string
 }
 
@@ -62,12 +64,37 @@ func (r *indexRevision) strongETag() bool {
 	return r != nil && r.etag != "" && !isWeakETag(r.etag)
 }
 
+func (r *indexRevision) ifMatchValue() string {
+	if !r.strongETag() {
+		return ""
+	}
+	if raw := strings.TrimSpace(r.rawETag); raw != "" && !isWeakETag(cleanETag(raw)) {
+		return raw
+	}
+	return `"` + r.etag + `"`
+}
+
+func (r *indexRevision) alternateIfMatchValue(used string) string {
+	if !r.strongETag() {
+		return ""
+	}
+	quoted := `"` + r.etag + `"`
+	unquoted := r.etag
+	if used == quoted && unquoted != used {
+		return unquoted
+	}
+	if used == unquoted && quoted != used {
+		return quoted
+	}
+	return ""
+}
+
 func indexPutHeaders(previous *indexRevision) (map[string]string, error) {
 	headers := map[string]string{"Content-Type": mimeForPath(remoteSpacesIndexPath)}
 	if previous == nil {
 		headers["If-None-Match"] = "*"
-	} else if previous.strongETag() {
-		headers["If-Match"] = `"` + previous.etag + `"`
+	} else if ifMatch := previous.ifMatchValue(); ifMatch != "" {
+		headers["If-Match"] = ifMatch
 	} else {
 		return nil, errors.New("远端未提供空间索引的强 ETag，无法安全更新")
 	}
@@ -79,9 +106,15 @@ func indexPutResult(resp httpResponse, err error) error {
 		return err
 	}
 	if resp.Status == http.StatusPreconditionFailed || resp.Status == http.StatusConflict {
-		return errIndexChanged
+		if summary := summarizeErrorBody(resp.Body); summary != "" {
+			return fmt.Errorf("%w (HTTP %d: %s)", errIndexChanged, resp.Status, summary)
+		}
+		return fmt.Errorf("%w (HTTP %d)", errIndexChanged, resp.Status)
 	}
 	if resp.Status < 200 || resp.Status >= 300 {
+		if summary := summarizeErrorBody(resp.Body); summary != "" {
+			return fmt.Errorf("上传远端空间索引失败 (HTTP %d): %s", resp.Status, summary)
+		}
 		return fmt.Errorf("上传远端空间索引失败 (HTTP %d)", resp.Status)
 	}
 	return nil
