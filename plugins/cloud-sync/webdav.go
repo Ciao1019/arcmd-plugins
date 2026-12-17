@@ -120,7 +120,10 @@ func (c *webdavClient) retryDelay(resp httpResponse, attempt int) time.Duration 
 }
 
 func (c *webdavClient) do(method, target string, headers map[string]string, body []byte) (httpResponse, error) {
-	req := c.request(method, target, headers, body)
+	return c.doRequest(c.request(method, target, headers, body))
+}
+
+func (c *webdavClient) doRequest(req httpBatchRequest) (httpResponse, error) {
 	resp, err := sdkDoHTTP(req)
 	for attempt := 0; err == nil && isRetryableDAVStatus(resp.Status) && attempt < len(davRetryBackoffs); attempt++ {
 		if c.sleep != nil {
@@ -129,6 +132,80 @@ func (c *webdavClient) do(method, target string, headers map[string]string, body
 		resp, err = sdkDoHTTP(req)
 	}
 	return resp, err
+}
+
+const davMaxRedirects = 5
+
+func isDAVRedirect(status int) bool {
+	switch status {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	}
+	return false
+}
+
+// Some WebDAV servers (123 云盘 etc.) answer GET with a 302 to a time-limited
+// signed CDN URL and only serve the bytes there. The host is asked not to
+// follow redirects, so the chain is followed here: the client can drop the
+// Authorization header before it reaches a foreign CDN host.
+func (c *webdavClient) doGet(target string, headers map[string]string) (httpResponse, error) {
+	cur := target
+	for hop := 0; ; hop++ {
+		var req httpBatchRequest
+		if hop == 0 {
+			req = c.request(http.MethodGet, cur, headers, nil)
+		} else {
+			req = c.request(http.MethodGet, cur, nil, nil)
+			if !sameDAVHost(target, cur) {
+				delete(req.Headers, "Authorization")
+			}
+		}
+		resp, err := c.doRequest(req)
+		if err != nil {
+			return resp, err
+		}
+		if !isDAVRedirect(resp.Status) {
+			return resp, nil
+		}
+		location := strings.TrimSpace(headerIgnoreCase(resp.Headers, "Location"))
+		if location == "" || hop >= davMaxRedirects {
+			return resp, nil
+		}
+		next, ok := resolveDAVLocation(cur, location)
+		if !ok {
+			return resp, nil
+		}
+		cur = next
+	}
+}
+
+func resolveDAVLocation(cur, location string) (string, bool) {
+	base, err := url.Parse(cur)
+	if err != nil {
+		return "", false
+	}
+	ref, err := url.Parse(location)
+	if err != nil {
+		return "", false
+	}
+	next := base.ResolveReference(ref)
+	if (next.Scheme != "http" && next.Scheme != "https") || next.Host == "" {
+		return "", false
+	}
+	return next.String(), true
+}
+
+func sameDAVHost(a, b string) bool {
+	ua, err := url.Parse(a)
+	if err != nil {
+		return false
+	}
+	ub, err := url.Parse(b)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(ua.Host, ub.Host)
 }
 
 func (c *webdavClient) urlFor(parts ...string) string {
@@ -474,7 +551,7 @@ func (c *webdavClient) ensureDir(prefix, relDir string) error {
 }
 
 func (c *webdavClient) Get(prefix, rel string) ([]byte, RemoteObject, error) {
-	resp, err := c.do(http.MethodGet, c.urlFor(c.root, prefix, rel), nil, nil)
+	resp, err := c.doGet(c.urlFor(c.root, prefix, rel), nil)
 	if err != nil {
 		return nil, RemoteObject{}, err
 	}
@@ -551,6 +628,13 @@ func (c *webdavClient) GetBatch(prefix string, rels []string) ([]RemoteGetResult
 				}
 				resp = retryResp
 			}
+			if isDAVRedirect(resp.Status) {
+				resp, err = c.doGet(reqs[i].URL, nil)
+				if err != nil {
+					out[idx] = RemoteGetResult{Err: err}
+					continue
+				}
+			}
 			data, meta, perr := parseDAVGetResponse(chunk[i], resp)
 			out[idx] = RemoteGetResult{Data: data, Meta: meta, Err: perr}
 		}
@@ -603,7 +687,7 @@ func (c *webdavClient) handleConditionalIndexRejection(target string, data []byt
 	origErr := indexPutResult(origResp, nil)
 	if previous == nil {
 		// Re-check whether another device actually created the index.
-		getResp, getErr := c.do(http.MethodGet, target, nil, nil)
+		getResp, getErr := c.doGet(target, nil)
 		if getErr != nil {
 			return origErr
 		}
@@ -672,7 +756,7 @@ func (c *webdavClient) handleConditionalIndexRejection(target string, data []byt
 }
 
 func (c *webdavClient) checkIndexUnchanged(target string, previous *indexRevision) (bool, error) {
-	resp, err := c.do(http.MethodGet, target, nil, nil)
+	resp, err := c.doGet(target, nil)
 	if err != nil {
 		return false, err
 	}
@@ -693,7 +777,7 @@ func (c *webdavClient) checkIndexUnchanged(target string, previous *indexRevisio
 }
 
 func (c *webdavClient) verifyIndexContents(target string, headers map[string]string, expectedHash string) (bool, error) {
-	resp, err := c.do(http.MethodGet, target, headers, nil)
+	resp, err := c.doGet(target, headers)
 	if err != nil {
 		return false, err
 	}
