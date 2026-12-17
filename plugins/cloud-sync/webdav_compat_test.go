@@ -214,13 +214,13 @@ func TestDAVRateLimitRetryAndBatchChunking(t *testing.T) {
 }
 
 func TestDAVGetFollows302RedirectToSignedCDN(t *testing.T) {
-	c := testDAV(t, "https://dav.example.com/dav", "ArcMD")
+	c := testDAV(t, "https://dav.jianguoyun.com/dav", "ArcMD")
 	c.sleep = func(time.Duration) {}
 	env := newMockHostEnv()
 	env.attach(t)
 
-	const indexURL = "https://dav.example.com/dav/ArcMD/.arcmd-sync/spaces.json"
-	const cdnURL = "https://cdn.example.com/signed/spaces.json?e=1&sig=abc"
+	const indexURL = "https://dav.jianguoyun.com/dav/ArcMD/.arcmd-sync/spaces.json"
+	const cdnURL = "https://cdn.jianguoyun.com/signed/spaces.json?e=1&sig=abc"
 	var davAuth, cdnAuth string
 	env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
 		switch req.URL {
@@ -255,13 +255,13 @@ func TestDAVGetFollows302RedirectToSignedCDN(t *testing.T) {
 }
 
 func TestDAVGetFollowsRelativeRedirectOnSameOrigin(t *testing.T) {
-	c := testDAV(t, "https://dav.example.com/dav", "ArcMD")
+	c := testDAV(t, "https://dav.jianguoyun.com/dav", "ArcMD")
 	c.sleep = func(time.Duration) {}
 	env := newMockHostEnv()
 	env.attach(t)
 
-	const noteURL = "https://dav.example.com/dav/ArcMD/Work/note.md"
-	const signedURL = "https://dav.example.com/dav/signed/note.md?sig=1"
+	const noteURL = "https://dav.jianguoyun.com/dav/ArcMD/Work/note.md"
+	const signedURL = "https://dav.jianguoyun.com/dav/signed/note.md?sig=1"
 	var signedAuth string
 	env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
 		switch req.URL {
@@ -286,17 +286,17 @@ func TestDAVGetFollowsRelativeRedirectOnSameOrigin(t *testing.T) {
 }
 
 func TestDAVGetBatchFollowsRedirect(t *testing.T) {
-	c := testDAV(t, "https://dav.example.com/dav", "ArcMD")
+	c := testDAV(t, "https://dav.jianguoyun.com/dav", "ArcMD")
 	c.sleep = func(time.Duration) {}
 	env := newMockHostEnv()
 	env.attach(t)
 
 	env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
 		switch {
-		case strings.HasPrefix(req.URL, "https://cdn.example.com/"):
+		case strings.HasPrefix(req.URL, "https://cdn.jianguoyun.com/"):
 			return hostReply{OK: true, Status: http.StatusOK}, []byte("cdn-body"), nil
 		case strings.HasSuffix(req.URL, "/b.md"):
-			return hostReply{OK: true, Status: http.StatusFound, Headers: map[string]string{"Location": "https://cdn.example.com/b.md?sig=1"}}, nil, nil
+			return hostReply{OK: true, Status: http.StatusFound, Headers: map[string]string{"Location": "https://cdn.jianguoyun.com/b.md?sig=1"}}, nil, nil
 		default:
 			return hostReply{OK: true, Status: http.StatusOK}, []byte("plain-body"), nil
 		}
