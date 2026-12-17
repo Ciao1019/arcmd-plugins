@@ -1,0 +1,16 @@
+services:
+  arcsync:
+    build: .
+    restart: unless-stopped
+    environment:
+      ARCSYNC_USERNAME: "arcmd"
+      ARCSYNC_PASSWORD: "CHANGE_ME"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 20s
