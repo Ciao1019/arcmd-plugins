@@ -124,6 +124,70 @@ func TestRemoteSpaceIndexWritePreconditions(t *testing.T) {
 	t.Cleanup(func() { setNativeHostBridge(nil) })
 }
 
+func TestBackblazeFirstIndexCreationAvoidsUnsupportedConditionalHeader(t *testing.T) {
+	newMockHostEnv().attach(t)
+	c, err := newS3Client("https://s3.us-west-004.backblazeb2.com", "us-west-004", "bucket", "user", "key", "ArcMD", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var puts int
+	setNativeHostBridge(func(frame []byte) ([]byte, error) {
+		var req hostRequest
+		if _, err := decodeTestFrame(frame, &req); err != nil {
+			return nil, err
+		}
+		switch req.Method {
+		case "GET":
+			return encodeTestFrame(hostReply{OK: true, Status: http.StatusNotFound}, []byte("missing"))
+		case "PUT":
+			if req.Headers["If-None-Match"] == "*" {
+				return encodeTestFrame(hostReply{OK: true, Status: http.StatusNotImplemented}, []byte("conditional header unsupported"))
+			}
+			puts++
+			return encodeTestFrame(hostReply{OK: true, Status: http.StatusOK}, nil)
+		default:
+			return nil, fmt.Errorf("unexpected %s request", req.Method)
+		}
+	})
+	t.Cleanup(func() { setNativeHostBridge(nil) })
+
+	if err := c.PutSpacesIndex([]byte("{}"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if puts != 1 {
+		t.Fatalf("PUT count = %d, want 1", puts)
+	}
+}
+
+func TestBackblazeExistingIndexKeepsConditionalWrite(t *testing.T) {
+	newMockHostEnv().attach(t)
+	c, err := newS3Client("https://s3.us-west-004.backblazeb2.com", "us-west-004", "bucket", "user", "key", "ArcMD", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setNativeHostBridge(func(frame []byte) ([]byte, error) {
+		var req hostRequest
+		if _, err := decodeTestFrame(frame, &req); err != nil {
+			return nil, err
+		}
+		if req.Method == "PUT" && req.Headers["If-Match"] == `"abc"` {
+			return encodeTestFrame(hostReply{OK: true, Status: http.StatusNotImplemented}, []byte("conditional header unsupported"))
+		}
+		if req.Method == "GET" {
+			return encodeTestFrame(hostReply{OK: true, Status: http.StatusOK, Headers: map[string]string{"ETag": `"abc"`}}, []byte("{}"))
+		}
+		if req.Method != "PUT" || req.Headers["If-Match"] != "" {
+			return nil, fmt.Errorf("Backblaze fallback sent conditional header: %q", req.Headers["If-Match"])
+		}
+		return encodeTestFrame(hostReply{OK: true, Status: http.StatusOK}, nil)
+	})
+	t.Cleanup(func() { setNativeHostBridge(nil) })
+
+	if err := c.PutSpacesIndex([]byte("{}"), &indexRevision{etag: "abc", contentHash: sha256HexBytes([]byte("{}"))}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBoundDeviceOnlyPublishesLocalMetadataEdits(t *testing.T) {
 	newMockHostEnv().attach(t)
 	backend := newMemBackend("test")

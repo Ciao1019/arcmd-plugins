@@ -17,16 +17,17 @@ import (
 )
 
 type s3Client struct {
-	endpoint      *url.URL
-	region        string
-	bucket        string
-	accessKey     string
-	secretKey     string
-	prefix        string
-	pathStyle     bool
-	allowInsecure bool
-	now           func() time.Time
-	sleep         func(time.Duration)
+	endpoint                  *url.URL
+	region                    string
+	bucket                    string
+	accessKey                 string
+	secretKey                 string
+	prefix                    string
+	pathStyle                 bool
+	allowInsecure             bool
+	supportsConditionalWrites bool
+	now                       func() time.Time
+	sleep                     func(time.Duration)
 }
 
 func newS3Client(endpoint, region, bucket, accessKey, secretKey, prefix string, pathStyle, allowInsecure bool) (*s3Client, error) {
@@ -56,17 +57,23 @@ func newS3Client(endpoint, region, bucket, accessKey, secretKey, prefix string, 
 		pathStyle = true
 	}
 	return &s3Client{
-		endpoint:      u,
-		region:        region,
-		bucket:        bucket,
-		accessKey:     accessKey,
-		secretKey:     secretKey,
-		prefix:        strings.Trim(prefix, "/"),
-		pathStyle:     pathStyle,
-		allowInsecure: allowInsecure,
-		now:           time.Now,
-		sleep:         time.Sleep,
+		endpoint:                  u,
+		region:                    region,
+		bucket:                    bucket,
+		accessKey:                 accessKey,
+		secretKey:                 secretKey,
+		prefix:                    strings.Trim(prefix, "/"),
+		pathStyle:                 pathStyle,
+		allowInsecure:             allowInsecure,
+		supportsConditionalWrites: !isBackblazeB2Host(host),
+		now:                       time.Now,
+		sleep:                     time.Sleep,
 	}, nil
+}
+
+func isBackblazeB2Host(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return host == "backblazeb2.com" || strings.HasSuffix(host, ".backblazeb2.com")
 }
 
 func (c *s3Client) Name() string { return "S3" }
@@ -352,7 +359,11 @@ func (c *s3Client) PutSpacesIndex(data []byte, previous *indexRevision) error {
 	key := joinSlash(c.prefix, remoteSpacesIndexPath)
 	headers, err := indexPutHeaders(previous)
 	if err == nil {
-		return indexPutResult(c.do(http.MethodPut, key, nil, headers, data))
+		resp, requestErr := c.do(http.MethodPut, key, nil, headers, data)
+		if c.supportsConditionalWrites || resp.Status != http.StatusNotImplemented {
+			return indexPutResult(resp, requestErr)
+		}
+		return c.putSpacesIndexWithoutCondition(key, data, previous)
 	}
 	// Some S3 gateways or edge proxies weaken or omit ETag on GET (e.g. compression).
 	// Probe HEAD for a strong ETag and bind it to the merged bytes before PUT.
@@ -374,6 +385,36 @@ func (c *s3Client) PutSpacesIndex(data []byte, previous *indexRevision) error {
 	if err := c.verifyIndexContents(key, headers["If-Match"], previous.contentHash); err != nil {
 		return err
 	}
+	return indexPutResult(c.do(http.MethodPut, key, nil, headers, data))
+}
+
+// Backblaze B2 may reject S3 conditional headers with 501. Re-read the index
+// before falling back to an unconditional PUT, so an existing revision is
+// never silently replaced by a stale merge.
+func (c *s3Client) putSpacesIndexWithoutCondition(key string, data []byte, previous *indexRevision) error {
+	resp, err := c.do(http.MethodGet, key, nil, nil, nil)
+	if err != nil {
+		return err
+	}
+	if resp.Status == http.StatusNotFound {
+		if previous != nil {
+			return errIndexChanged
+		}
+	} else if resp.Status == http.StatusOK {
+		if previous == nil {
+			return errIndexChanged
+		}
+		current, _, err := parseS3GetResponse(remoteSpacesIndexPath, resp)
+		if err != nil {
+			return err
+		}
+		if previous.contentHash == "" || sha256HexBytes(current) != previous.contentHash {
+			return errIndexChanged
+		}
+	} else {
+		return parseS3Error(resp.Status, resp.Body, resp.Headers)
+	}
+	headers := map[string]string{"Content-Type": mimeForPath(remoteSpacesIndexPath)}
 	return indexPutResult(c.do(http.MethodPut, key, nil, headers, data))
 }
 
