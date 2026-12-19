@@ -25,6 +25,7 @@ type s3Client struct {
 	prefix        string
 	pathStyle     bool
 	allowInsecure bool
+	backblazeB2   bool
 	now           func() time.Time
 	sleep         func(time.Duration)
 }
@@ -64,9 +65,15 @@ func newS3Client(endpoint, region, bucket, accessKey, secretKey, prefix string, 
 		prefix:        strings.Trim(prefix, "/"),
 		pathStyle:     pathStyle,
 		allowInsecure: allowInsecure,
+		backblazeB2:   isBackblazeB2Host(host),
 		now:           time.Now,
 		sleep:         time.Sleep,
 	}, nil
+}
+
+func isBackblazeB2Host(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return host == "backblazeb2.com" || strings.HasSuffix(host, ".backblazeb2.com")
 }
 
 func (c *s3Client) Name() string { return "S3" }
@@ -350,6 +357,9 @@ func (c *s3Client) GetBatch(prefix string, rels []string) ([]RemoteGetResult, er
 
 func (c *s3Client) PutSpacesIndex(data []byte, previous *indexRevision) error {
 	key := joinSlash(c.prefix, remoteSpacesIndexPath)
+	if c.backblazeB2 && previous == nil {
+		return c.putNewSpacesIndexBackblaze(key, data)
+	}
 	headers, err := indexPutHeaders(previous)
 	if err == nil {
 		return indexPutResult(c.do(http.MethodPut, key, nil, headers, data))
@@ -374,6 +384,27 @@ func (c *s3Client) PutSpacesIndex(data []byte, previous *indexRevision) error {
 	if err := c.verifyIndexContents(key, headers["If-Match"], previous.contentHash); err != nil {
 		return err
 	}
+	return indexPutResult(c.do(http.MethodPut, key, nil, headers, data))
+}
+
+// Backblaze B2's S3-compatible API rejects If-None-Match: * with 501. Keep
+// the normal conditional-write path for every other S3 provider, and only
+// use a read-before-write fallback for a missing index on B2. If another
+// device creates the index between the read and the PUT, the next sync will
+// reload it and merge again; never overwrite an index that was already there
+// when this operation began.
+func (c *s3Client) putNewSpacesIndexBackblaze(key string, data []byte) error {
+	resp, err := c.do(http.MethodGet, key, nil, nil, nil)
+	if err != nil {
+		return err
+	}
+	if resp.Status != http.StatusNotFound {
+		if resp.Status == http.StatusOK {
+			return errIndexChanged
+		}
+		return parseS3Error(resp.Status, resp.Body, resp.Headers)
+	}
+	headers := map[string]string{"Content-Type": mimeForPath(remoteSpacesIndexPath)}
 	return indexPutResult(c.do(http.MethodPut, key, nil, headers, data))
 }
 
