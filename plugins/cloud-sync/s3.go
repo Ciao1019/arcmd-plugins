@@ -357,12 +357,13 @@ func (c *s3Client) GetBatch(prefix string, rels []string) ([]RemoteGetResult, er
 
 func (c *s3Client) PutSpacesIndex(data []byte, previous *indexRevision) error {
 	key := joinSlash(c.prefix, remoteSpacesIndexPath)
-	if c.backblazeB2 && previous == nil {
-		return c.putNewSpacesIndexBackblaze(key, data)
-	}
 	headers, err := indexPutHeaders(previous)
 	if err == nil {
-		return indexPutResult(c.do(http.MethodPut, key, nil, headers, data))
+		resp, requestErr := c.do(http.MethodPut, key, nil, headers, data)
+		if !c.backblazeB2 || resp.Status != http.StatusNotImplemented {
+			return indexPutResult(resp, requestErr)
+		}
+		return c.putSpacesIndexWithoutCondition(key, data, previous)
 	}
 	// Some S3 gateways or edge proxies weaken or omit ETag on GET (e.g. compression).
 	// Probe HEAD for a strong ETag and bind it to the merged bytes before PUT.
@@ -387,21 +388,30 @@ func (c *s3Client) PutSpacesIndex(data []byte, previous *indexRevision) error {
 	return indexPutResult(c.do(http.MethodPut, key, nil, headers, data))
 }
 
-// Backblaze B2's S3-compatible API rejects If-None-Match: * with 501. Keep
-// the normal conditional-write path for every other S3 provider, and only
-// use a read-before-write fallback for a missing index on B2. If another
-// device creates the index between the read and the PUT, the next sync will
-// reload it and merge again; never overwrite an index that was already there
-// when this operation began.
-func (c *s3Client) putNewSpacesIndexBackblaze(key string, data []byte) error {
+// Backblaze B2 may reject S3 conditional headers with 501. Re-read the index
+// before falling back to an unconditional PUT, so an existing revision is
+// never silently replaced by a stale merge.
+func (c *s3Client) putSpacesIndexWithoutCondition(key string, data []byte, previous *indexRevision) error {
 	resp, err := c.do(http.MethodGet, key, nil, nil, nil)
 	if err != nil {
 		return err
 	}
-	if resp.Status != http.StatusNotFound {
-		if resp.Status == http.StatusOK {
+	if resp.Status == http.StatusNotFound {
+		if previous != nil {
 			return errIndexChanged
 		}
+	} else if resp.Status == http.StatusOK {
+		if previous == nil {
+			return errIndexChanged
+		}
+		current, _, err := parseS3GetResponse(remoteSpacesIndexPath, resp)
+		if err != nil {
+			return err
+		}
+		if previous.contentHash == "" || sha256HexBytes(current) != previous.contentHash {
+			return errIndexChanged
+		}
+	} else {
 		return parseS3Error(resp.Status, resp.Body, resp.Headers)
 	}
 	headers := map[string]string{"Content-Type": mimeForPath(remoteSpacesIndexPath)}

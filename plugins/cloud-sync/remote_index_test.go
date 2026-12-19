@@ -140,10 +140,10 @@ func TestBackblazeFirstIndexCreationAvoidsUnsupportedConditionalHeader(t *testin
 		case "GET":
 			return encodeTestFrame(hostReply{OK: true, Status: http.StatusNotFound}, []byte("missing"))
 		case "PUT":
-			puts++
-			if req.Headers["If-None-Match"] != "" {
-				t.Fatalf("Backblaze first write sent If-None-Match: %q", req.Headers["If-None-Match"])
+			if req.Headers["If-None-Match"] == "*" {
+				return encodeTestFrame(hostReply{OK: true, Status: http.StatusNotImplemented}, []byte("conditional header unsupported"))
 			}
+			puts++
 			return encodeTestFrame(hostReply{OK: true, Status: http.StatusOK}, nil)
 		default:
 			return nil, fmt.Errorf("unexpected %s request", req.Method)
@@ -170,14 +170,20 @@ func TestBackblazeExistingIndexKeepsConditionalWrite(t *testing.T) {
 		if _, err := decodeTestFrame(frame, &req); err != nil {
 			return nil, err
 		}
-		if req.Method != "PUT" || req.Headers["If-Match"] != `"abc"` {
-			return nil, fmt.Errorf("existing Backblaze write lost If-Match: %q", req.Headers["If-Match"])
+		if req.Method == "PUT" && req.Headers["If-Match"] == `"abc"` {
+			return encodeTestFrame(hostReply{OK: true, Status: http.StatusNotImplemented}, []byte("conditional header unsupported"))
+		}
+		if req.Method == "GET" {
+			return encodeTestFrame(hostReply{OK: true, Status: http.StatusOK, Headers: map[string]string{"ETag": `"abc"`}}, []byte("{}"))
+		}
+		if req.Method != "PUT" || req.Headers["If-Match"] != "" {
+			return nil, fmt.Errorf("Backblaze fallback sent conditional header: %q", req.Headers["If-Match"])
 		}
 		return encodeTestFrame(hostReply{OK: true, Status: http.StatusOK}, nil)
 	})
 	t.Cleanup(func() { setNativeHostBridge(nil) })
 
-	if err := c.PutSpacesIndex([]byte("{}"), &indexRevision{etag: "abc"}); err != nil {
+	if err := c.PutSpacesIndex([]byte("{}"), &indexRevision{etag: "abc", contentHash: sha256HexBytes([]byte("{}"))}); err != nil {
 		t.Fatal(err)
 	}
 }
