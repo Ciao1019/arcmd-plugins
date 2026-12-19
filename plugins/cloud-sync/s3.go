@@ -17,17 +17,17 @@ import (
 )
 
 type s3Client struct {
-	endpoint      *url.URL
-	region        string
-	bucket        string
-	accessKey     string
-	secretKey     string
-	prefix        string
-	pathStyle     bool
-	allowInsecure bool
-	backblazeB2   bool
-	now           func() time.Time
-	sleep         func(time.Duration)
+	endpoint                  *url.URL
+	region                    string
+	bucket                    string
+	accessKey                 string
+	secretKey                 string
+	prefix                    string
+	pathStyle                 bool
+	allowInsecure             bool
+	supportsConditionalWrites bool
+	now                       func() time.Time
+	sleep                     func(time.Duration)
 }
 
 func newS3Client(endpoint, region, bucket, accessKey, secretKey, prefix string, pathStyle, allowInsecure bool) (*s3Client, error) {
@@ -57,17 +57,17 @@ func newS3Client(endpoint, region, bucket, accessKey, secretKey, prefix string, 
 		pathStyle = true
 	}
 	return &s3Client{
-		endpoint:      u,
-		region:        region,
-		bucket:        bucket,
-		accessKey:     accessKey,
-		secretKey:     secretKey,
-		prefix:        strings.Trim(prefix, "/"),
-		pathStyle:     pathStyle,
-		allowInsecure: allowInsecure,
-		backblazeB2:   isBackblazeB2Host(host),
-		now:           time.Now,
-		sleep:         time.Sleep,
+		endpoint:                  u,
+		region:                    region,
+		bucket:                    bucket,
+		accessKey:                 accessKey,
+		secretKey:                 secretKey,
+		prefix:                    strings.Trim(prefix, "/"),
+		pathStyle:                 pathStyle,
+		allowInsecure:             allowInsecure,
+		supportsConditionalWrites: !isBackblazeB2Host(host),
+		now:                       time.Now,
+		sleep:                     time.Sleep,
 	}, nil
 }
 
@@ -360,7 +360,7 @@ func (c *s3Client) PutSpacesIndex(data []byte, previous *indexRevision) error {
 	headers, err := indexPutHeaders(previous)
 	if err == nil {
 		resp, requestErr := c.do(http.MethodPut, key, nil, headers, data)
-		if !c.backblazeB2 || resp.Status != http.StatusNotImplemented {
+		if c.supportsConditionalWrites || resp.Status != http.StatusNotImplemented {
 			return indexPutResult(resp, requestErr)
 		}
 		return c.putSpacesIndexWithoutCondition(key, data, previous)
