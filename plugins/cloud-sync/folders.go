@@ -59,18 +59,26 @@ func previousAutoFolder(backend RemoteBackend, id, indexed string) (string, bool
 	return indexed, false, nil
 }
 
+// An empty value marks a space with more than one historical copy. Keep
+// the ambiguity independent of map iteration or listing order.
+type indexedFolders map[string]string
+
+func (byID indexedFolders) add(id, folder string) {
+	if id == "" || cleanRemoteFolder(folder) == "" {
+		return
+	}
+	if previous, ok := byID[id]; ok && previous != folder {
+		byID[id] = ""
+		return
+	}
+	byID[id] = folder
+}
+
 func planSpaceFolders(backend RemoteBackend, spaces []spaceInfo, bindings map[string]spaceBinding, idx remoteSpacesIndex) folderPlan {
 	plan := folderPlan{problems: map[string]error{}, remember: map[string]bool{}}
-	indexed := map[string]string{}
-	duplicates := map[string]bool{}
+	indexed := indexedFolders{}
 	for folder, entry := range idx.Spaces {
-		if entry.RemoteID == "" || cleanRemoteFolder(folder) == "" {
-			continue
-		}
-		if indexed[entry.RemoteID] != "" {
-			duplicates[entry.RemoteID] = true
-		}
-		indexed[entry.RemoteID] = folder
+		indexed.add(entry.RemoteID, folder)
 	}
 	reserved := map[string]spaceBinding{}
 	for _, sp := range spaces {
@@ -78,7 +86,7 @@ func planSpaceFolders(backend RemoteBackend, spaces []spaceInfo, bindings map[st
 			reserved[sp.ID] = b
 			continue
 		}
-		if duplicates[sp.ID] {
+		if folder, known := indexed[sp.ID]; known && folder == "" {
 			plan.problems[sp.ID] = errors.New("云端有多个同一空间的目录，请在同步设置中手动关联要使用的目录")
 			continue
 		}
@@ -120,8 +128,15 @@ func planSpaceFolders(backend RemoteBackend, spaces []spaceInfo, bindings map[st
 // Keep this local information separate from the shared space index.
 func discoveryData(backend RemoteBackend, cfg map[string]any, items []remoteSpaceEntry) map[string]any {
 	folders := map[string]string{}
+	indexed := indexedFolders{}
+	for _, item := range items {
+		indexed.add(item.RemoteID, item.Folder)
+	}
 	for _, id := range strSliceCfg(cfg, "spaces") {
-		folder, _, err := previousAutoFolder(backend, id, "")
+		if folder, known := indexed[id]; known && folder == "" {
+			continue
+		}
+		folder, _, err := previousAutoFolder(backend, id, indexed[id])
 		if err == nil && folder != "" {
 			folders[id] = folder
 		}

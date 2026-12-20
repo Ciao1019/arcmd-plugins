@@ -35,6 +35,14 @@ func TestAutomaticFolderSurvivesRenameAndSecondDevice(t *testing.T) {
 				delete(env.state, autoFolderKey(b, "one"))
 			}
 			env.spaces[0].Name = "BB"
+			items, err := listRemoteSpaces(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := discoveryData(b, map[string]any{"spaces": []string{"one"}}, items)
+			if before["automaticSpaceFolders"].(map[string]string)["one"] != "AA" {
+				t.Fatalf("discovery before resync: %v", before)
+			}
 			env.setFile("one", "Note.md", []byte("new text"), 2000, false)
 			if err := syncFolderTest(t, env, b, nil); err != nil {
 				t.Fatal(err)
