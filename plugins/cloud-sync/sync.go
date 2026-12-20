@@ -180,6 +180,10 @@ func runSyncSpaces(cfg map[string]any, trigger string, onlySpaceIDs []string) (s
 		return rec, err
 	}
 
+	return syncSelectedSpaces(backend, selectedIDs, onlySpaceIDs, bindings, rec, start)
+}
+
+func syncSelectedSpaces(backend RemoteBackend, selectedIDs, onlySpaceIDs []string, bindings map[string]spaceBinding, rec syncRecord, start time.Time) (syncRecord, error) {
 	allSpaces, err := sdkListSpaces()
 	if err != nil {
 		rec.Error = err.Error()
@@ -211,7 +215,6 @@ func runSyncSpaces(cfg map[string]any, trigger string, onlySpaceIDs []string) (s
 		return rec, err
 	}
 
-	prefixes := spacePrefixesWithBindings(allTargets, bindings)
 	targets := allTargets
 	if len(onlySet) > 0 {
 		targets = nil
@@ -227,11 +230,30 @@ func runSyncSpaces(cfg map[string]any, trigger string, onlySpaceIDs []string) (s
 		}
 	}
 
+	idx, _, err := loadRemoteSpacesIndex(backend)
+	if err != nil {
+		rec.Error = err.Error()
+		return rec, err
+	}
+	plan := planSpaceFolders(backend, allTargets, bindings, idx)
+	prefixes := plan.prefixes
+
 	var firstErr error
 	var syncedOK []spaceInfo
 	for _, sp := range targets {
 		rec.Spaces = append(rec.Spaces, sp.Name)
-		st, err := syncOneSpace(backend, sp, prefixes[sp.ID])
+		var st syncStats
+		err := plan.problems[sp.ID]
+		if err == nil && plan.remember[sp.ID] {
+			// A failed transfer may already have uploaded some files. Reserve
+			// the folder before the first write so a retry cannot fork them.
+			err = sdkSetState(autoFolderKey(backend, sp.ID), []byte(prefixes[sp.ID]))
+		}
+		if err == nil {
+			folder := prefixes[sp.ID]
+			retained := bindings[sp.ID].RemoteFolder == "" && folder != sanitizeSpaceFolder(sp.Name)
+			st, err = syncSpaceFiles(backend, sp, folder, retained)
+		}
 		rec.Uploaded += st.Uploaded
 		rec.Downloaded += st.Downloaded
 		rec.Merged += st.Merged
@@ -425,7 +447,7 @@ func publishRemoteSpacesIndex(backend RemoteBackend, synced []spaceInfo, prefixe
 			remoteID = sp.ID
 		}
 		change := spaceIndexChange{
-			key: "space_meta_" + sha256HexBytes([]byte(sp.ID+"\x00"+backend.TargetID(folder))) + ".json",
+			key: spaceMetaKey(backend, sp.ID, folder),
 			local: remoteSpaceEntry{
 				Folder: folder, RemoteID: remoteID,
 				Name: sp.Name, Icon: sp.Icon, Symbol: sp.Symbol, Color: sp.Color, Theme: sp.Theme,
@@ -751,7 +773,7 @@ func saveBaseline(spaceID string, b syncBaseline) error {
 	return sdkSetState(baselineKey(spaceID), data)
 }
 
-func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats, error) {
+func syncSpaceFiles(backend RemoteBackend, sp spaceInfo, prefix string, retained bool) (syncStats, error) {
 	var stats syncStats
 	localList, err := sdkListFiles(sp.ID)
 	if err != nil {
@@ -767,9 +789,15 @@ func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats
 		return stats, err
 	}
 	if base.Target != "" && targetID != "" && base.Target != targetID {
-		// Remote target changed (space renamed, prefix/bucket/provider changed, or duplicate space disambiguated);
+		// The selected remote target changed (explicit binding, prefix, bucket or provider).
 		// reset baseline so untouched local files are not treated as remotely deleted.
 		base = syncBaseline{Version: 1, Target: targetID, Files: map[string]baselineEntry{}}
+	}
+	// A user may have renamed the folder on the server too. An empty
+	// listing at the retained path is then indistinguishable from a remote
+	// mass deletion. Leave all copies and the baseline intact until re-bound.
+	if retained && len(remoteList) == 0 && len(localList) > 0 && len(base.Files) > 0 {
+		return stats, fmt.Errorf("原云端目录「%s」为空或已移动，请检查后手动关联远端空间", prefix)
 	}
 	next := syncBaseline{
 		Version: 1,

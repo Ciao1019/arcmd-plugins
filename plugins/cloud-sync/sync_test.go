@@ -14,6 +14,10 @@ import (
 	"time"
 )
 
+func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats, error) {
+	return syncSpaceFiles(backend, sp, prefix, false)
+}
+
 type mockHostFile struct {
 	data    []byte
 	modNano int64

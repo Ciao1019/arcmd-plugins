@@ -15,6 +15,7 @@ import (
 )
 
 type webdavClient struct {
+	username      string
 	baseURL       *url.URL
 	authHeader    string
 	root          string
@@ -43,6 +44,7 @@ func newWebDAVClient(rawURL, username, password, root string, allowInsecure bool
 		auth = "Basic " + base64.StdEncoding.EncodeToString([]byte(username+":"+password))
 	}
 	return &webdavClient{
+		username:      username,
 		baseURL:       u,
 		authHeader:    auth,
 		root:          strings.Trim(path.Clean("/"+root), "/"),
