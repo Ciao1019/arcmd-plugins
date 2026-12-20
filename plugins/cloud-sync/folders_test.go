@@ -190,31 +190,140 @@ func TestFailedUploadKeepsItsFolderOnRetry(t *testing.T) {
 }
 
 func TestMissingFolderDuringRenamePreservesLocalFiles(t *testing.T) {
+	for _, leftover := range []string{"", ".DS_Store", "Unrelated.md"} {
+		t.Run("leftover="+leftover, func(t *testing.T) {
+			env := newMockHostEnv()
+			b := newMemBackend("remote")
+			env.spaces = []spaceInfo{{ID: "one", Name: "AA"}}
+			env.setFile("one", "Keep.md", []byte("keep"), 1000, false)
+			if err := syncFolderTest(t, env, b, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Delete("AA", "Keep.md"); err != nil {
+				t.Fatal(err)
+			}
+			if leftover != "" {
+				if _, err := b.Put("AA", leftover, []byte("unrelated")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := b.Put("BB", "Keep.md", []byte("moved")); err != nil {
+				t.Fatal(err)
+			}
+			env.spaces[0].Name = "BB"
+			if err := syncFolderTest(t, env, b, nil); err == nil {
+				t.Fatalf("missing folder accepted as a mass deletion, trashed = %v", env.trashed)
+			}
+			if !env.hasFile("one", "Keep.md") || len(env.trashed) != 0 {
+				t.Fatal("local file deleted after rename")
+			}
+			if got, _, err := b.Get("BB", "Keep.md"); err != nil || string(got) != "moved" {
+				t.Fatal("changed the moved directory")
+			}
+			base, err := readBaseline("one")
+			if err != nil || len(base.Files) != 1 || base.Target != b.TargetID("AA") {
+				t.Fatal("lost baseline during rename")
+			}
+		})
+	}
+}
+
+func TestRenamedSpaceSyncsOrdinaryDeletionsAndConfirmedFolder(t *testing.T) {
 	env := newMockHostEnv()
 	b := newMemBackend("remote")
 	env.spaces = []spaceInfo{{ID: "one", Name: "AA"}}
-	env.setFile("one", "Keep.md", []byte("keep"), 1000, false)
+	for _, file := range []string{"Keep.md", "Remove.md"} {
+		env.setFile("one", file, []byte(file), 1000, false)
+	}
 	if err := syncFolderTest(t, env, b, nil); err != nil {
 		t.Fatal(err)
+	}
+	env.spaces[0].Name = "BB"
+	if err := b.Delete("AA", "Remove.md"); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncFolderTest(t, env, b, nil); err != nil {
+		t.Fatal(err)
+	}
+	if env.hasFile("one", "Remove.md") || !env.hasFile("one", "Keep.md") {
+		t.Fatal("ordinary remote deletion did not propagate")
 	}
 	if err := b.Delete("AA", "Keep.md"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.Put("BB", "Keep.md", []byte("moved")); err != nil {
+	if err := syncFolderTest(t, env, b, nil); err == nil || !env.hasFile("one", "Keep.md") {
+		t.Fatal("unconfirmed deletion proceeded")
+	}
+	if err := syncFolderTest(t, env, b, map[string]spaceBinding{"one": {RemoteFolder: "AA"}}); err != nil {
 		t.Fatal(err)
 	}
-	env.spaces[0].Name = "BB"
-	if err := syncFolderTest(t, env, b, nil); err == nil {
-		t.Fatal("missing folder accepted as a mass deletion")
+	if env.hasFile("one", "Keep.md") || len(env.trashed) != 2 {
+		t.Fatalf("confirmed folder was not honored, trashed = %v", env.trashed)
 	}
-	if !env.hasFile("one", "Keep.md") || len(env.trashed) != 0 {
-		t.Fatal("local file deleted after rename")
+}
+
+func TestDAVAccountSwitchDoesNotDeleteLocalFiles(t *testing.T) {
+	env := newMockHostEnv()
+	env.attach(t)
+	sp := spaceInfo{ID: "one", Name: "AA"}
+	client := func(user string) *webdavClient {
+		c, err := newWebDAVClient("https://dav.example.invalid", user, "pw", "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
 	}
-	if got, _, err := b.Get("BB", "Keep.md"); err != nil || string(got) != "moved" {
-		t.Fatal("changed the moved directory")
+	env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
+		switch req.Method {
+		case "PROPFIND":
+			return hostReply{OK: true, Status: 207}, []byte(davOpen + davClose), nil
+		case "MKCOL", "PUT":
+			return hostReply{OK: true, Status: 201}, nil, nil
+		default:
+			t.Fatalf("unexpected %s", req.Method)
+			return hostReply{}, nil, nil
+		}
 	}
-	base, err := readBaseline("one")
-	if err != nil || len(base.Files) != 1 || base.Target != b.TargetID("AA") {
-		t.Fatal("lost baseline during rename")
+	env.setFile("one", "Note.md", []byte("keep"), 1000, false)
+	for _, name := range []string{"first", "second"} {
+		st, err := syncOneSpace(client(name), sp, "AA")
+		if err != nil || st.Uploaded != 1 || len(env.trashed) != 0 || !env.hasFile("one", "Note.md") {
+			t.Fatalf("DAV account %s sync stats = %+v, trashed = %v, err=%v", name, st, env.trashed, err)
+		}
+	}
+}
+
+func TestDAVLegacyRenameRetainsFolderAndMigratesBaseline(t *testing.T) {
+	env := newMockHostEnv()
+	env.attach(t)
+	dav := testDAV(t, "https://dav.example.invalid", "")
+	sp := spaceInfo{ID: "one", Name: "BB"}
+	oldTarget := "webdav|https://dav.example.invalid|AA"
+	env.state[spaceMetaKey(sp.ID, oldTarget)] = []byte(`{"remoteId":"one","folder":"AA","name":"AA"}`)
+	env.setFile(sp.ID, "Note.md", []byte("keep"), 1000, false)
+	base := syncBaseline{Target: oldTarget, Files: map[string]baselineEntry{"Note.md": {LocalSize: 4, LocalModNano: 1000, LocalSHA256: sha256HexBytes([]byte("keep")), RemoteSize: 4, RemoteETag: "v1"}}}
+	if err := saveBaseline(sp.ID, base); err != nil {
+		t.Fatal(err)
+	}
+	if folder, _, err := previousAutoFolder(dav, sp.ID, "AA"); err != nil || folder != "AA" {
+		t.Fatalf("old mapping = %q, err = %v", folder, err)
+	}
+	var files string
+	env.httpFn = func(req hostRequest, _ []byte) (hostReply, []byte, error) {
+		if req.Method != "PROPFIND" || req.URL != "https://dav.example.invalid/AA/" {
+			t.Fatalf("unexpected request %s %s", req.Method, req.URL)
+		}
+		return hostReply{OK: true, Status: 207}, []byte(davOpen + files + davClose), nil
+	}
+	if _, err := syncSpaceFiles(dav, sp, "AA", false); err == nil || len(env.trashed) > 0 {
+		t.Fatal("empty account was trusted during upgrade")
+	}
+	files = davEntry("/AA/Note.md", `<D:getcontentlength>4</D:getcontentlength><D:getetag>"v1"</D:getetag>`)
+	if st, err := syncSpaceFiles(dav, sp, "AA", false); err != nil || st.Unchanged != 1 {
+		t.Fatalf("upgrade re-transferred the document, stats=%+v, err=%v", st, err)
+	}
+	after, err := readBaseline(sp.ID)
+	if err != nil || after.Target == oldTarget || after.Target != dav.TargetID("AA") || len(after.Files) != 1 {
+		t.Fatalf("baseline not migrated: %+v, err=%v", after, err)
 	}
 }

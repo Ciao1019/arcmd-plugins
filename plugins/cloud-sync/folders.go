@@ -9,16 +9,23 @@ import (
 // A space's display name seeds its first folder. Later renames must keep the
 // same file baseline, even after switching back from another storage target.
 func autoFolderKey(backend RemoteBackend, id string) string {
-	target := backend.TargetID("")
-	// A WebDAV URL can expose a different home directory to each account.
-	if dav, ok := backend.(*webdavClient); ok {
-		target += "\x00" + dav.username
-	}
-	return "auto_folder_" + sha256HexBytes([]byte(id+"\x00"+target)) + ".txt"
+	return "auto_folder_" + sha256HexBytes([]byte(id+"\x00"+backend.TargetID(""))) + ".txt"
 }
 
-func spaceMetaKey(backend RemoteBackend, id, folder string) string {
-	return "space_meta_" + sha256HexBytes([]byte(id+"\x00"+backend.TargetID(folder))) + ".json"
+func spaceMetaKey(id, target string) string {
+	return "space_meta_" + sha256HexBytes([]byte(id+"\x00"+target)) + ".json"
+}
+
+// WebDAV metadata written before 0.2.7 was keyed by URL and folder only.
+// Read it for migration but write only to the account-specific key.
+func readSpaceMeta(backend RemoteBackend, id, folder string) ([]byte, bool, error) {
+	raw, err := sdkGetState(spaceMetaKey(id, backend.TargetID(folder)))
+	dav, ok := backend.(*webdavClient)
+	if err != nil || len(raw) > 0 || !ok {
+		return raw, false, err
+	}
+	raw, err = sdkGetState(spaceMetaKey(id, dav.legacyTargetID(folder)))
+	return raw, len(raw) > 0, err
 }
 
 type folderPlan struct {
@@ -44,7 +51,7 @@ func previousAutoFolder(backend RemoteBackend, id, indexed string) (string, bool
 	if indexed == "" {
 		return "", false, nil
 	}
-	raw, err = sdkGetState(spaceMetaKey(backend, id, indexed))
+	raw, _, err = readSpaceMeta(backend, id, indexed)
 	if err != nil || len(raw) == 0 {
 		return "", false, err
 	}
@@ -142,4 +149,19 @@ func discoveryData(backend RemoteBackend, cfg map[string]any, items []remoteSpac
 		}
 	}
 	return map[string]any{"remoteSpaces": items, "exactRemoteFolderNames": true, "automaticSpaceFolders": folders}
+}
+
+// Stop only when the server has lost every known path while this device
+// still holds a synced file. An explicit binding confirms the user's choice.
+func missingRetainedFiles(previous map[string]baselineEntry, local map[string]spaceFileEntry, remote map[string]RemoteObject) bool {
+	stillLocal := false
+	for rel := range previous {
+		if _, ok := remote[rel]; ok {
+			return false
+		}
+		if _, ok := local[rel]; ok {
+			stillLocal = true
+		}
+	}
+	return stillLocal
 }

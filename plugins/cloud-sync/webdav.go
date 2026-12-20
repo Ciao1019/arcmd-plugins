@@ -15,7 +15,7 @@ import (
 )
 
 type webdavClient struct {
-	username      string
+	accountID     string
 	baseURL       *url.URL
 	authHeader    string
 	root          string
@@ -44,7 +44,7 @@ func newWebDAVClient(rawURL, username, password, root string, allowInsecure bool
 		auth = "Basic " + base64.StdEncoding.EncodeToString([]byte(username+":"+password))
 	}
 	return &webdavClient{
-		username:      username,
+		accountID:     sha256HexBytes([]byte(username)),
 		baseURL:       u,
 		authHeader:    auth,
 		root:          strings.Trim(path.Clean("/"+root), "/"),
@@ -57,7 +57,13 @@ func newWebDAVClient(rawURL, username, password, root string, allowInsecure bool
 
 func (c *webdavClient) Name() string { return "WebDAV" }
 
+// A WebDAV URL can expose a different home directory to each account.
+// Include the account in every persisted target without storing credentials.
 func (c *webdavClient) TargetID(prefix string) string {
+	return c.legacyTargetID(prefix) + "\x00" + c.accountID
+}
+
+func (c *webdavClient) legacyTargetID(prefix string) string {
 	return fmt.Sprintf("webdav|%s://%s%s|%s",
 		strings.ToLower(c.baseURL.Scheme),
 		strings.ToLower(c.baseURL.Host),

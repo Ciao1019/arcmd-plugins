@@ -15,7 +15,7 @@ import (
 )
 
 func syncOneSpace(backend RemoteBackend, sp spaceInfo, prefix string) (syncStats, error) {
-	return syncSpaceFiles(backend, sp, prefix, false)
+	return syncSpaceFiles(backend, sp, prefix, true)
 }
 
 type mockHostFile struct {
