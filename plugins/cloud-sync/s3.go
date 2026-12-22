@@ -69,6 +69,11 @@ func newS3Client(endpoint, region, bucket, accessKey, secretKey, prefix string, 
 	}, nil
 }
 
+func isBackblazeB2Host(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return host == "backblazeb2.com" || strings.HasSuffix(host, ".backblazeb2.com")
+}
+
 func (c *s3Client) Name() string { return "S3" }
 
 func normalizeS3Host(u *url.URL) string {
@@ -352,7 +357,7 @@ func (c *s3Client) PutSpacesIndex(data []byte, previous *indexRevision) error {
 	key := joinSlash(c.prefix, remoteSpacesIndexPath)
 	headers, err := indexPutHeaders(previous)
 	if err == nil {
-		return indexPutResult(c.do(http.MethodPut, key, nil, headers, data))
+		return c.putConditionalIndex(key, data, previous, headers)
 	}
 	// Some S3 gateways or edge proxies weaken or omit ETag on GET (e.g. compression).
 	// Probe HEAD for a strong ETag and bind it to the merged bytes before PUT.
@@ -374,7 +379,31 @@ func (c *s3Client) PutSpacesIndex(data []byte, previous *indexRevision) error {
 	if err := c.verifyIndexContents(key, headers["If-Match"], previous.contentHash); err != nil {
 		return err
 	}
-	return indexPutResult(c.do(http.MethodPut, key, nil, headers, data))
+	return c.putConditionalIndex(key, data, previous, headers)
+}
+
+func (c *s3Client) putConditionalIndex(key string, data []byte, previous *indexRevision, headers map[string]string) error {
+	resp, err := c.do(http.MethodPut, key, nil, headers, data)
+	if err != nil || resp.Status != http.StatusNotImplemented || !isBackblazeB2Host(c.endpoint.Hostname()) {
+		return indexPutResult(resp, err)
+	}
+
+	// B2 can reject conditional PUT with 501. Recheck the merged revision
+	// immediately before the best-effort write. This cannot make it atomic.
+	current, _, err := c.Get("", remoteSpacesIndexPath)
+	switch {
+	case errors.Is(err, errRemoteNotFound):
+		if previous != nil {
+			return errIndexChanged
+		}
+	case err != nil:
+		return err
+	case previous == nil || previous.contentHash == "" || sha256HexBytes(current) != previous.contentHash:
+		return errIndexChanged
+	}
+	return indexPutResult(c.do(http.MethodPut, key, nil, map[string]string{
+		"Content-Type": mimeForPath(remoteSpacesIndexPath),
+	}, data))
 }
 
 func (c *s3Client) verifyIndexContents(key, ifMatch, expectedHash string) error {
