@@ -62,7 +62,7 @@ func handleRequest(req pluginRequest) (pluginResponse, error) {
 		return pluginResponse{
 			Toast:  msg,
 			Status: msg,
-			Data:   map[string]any{"remoteSpaces": items, "exactRemoteFolderNames": true},
+			Data:   discoveryData(backend, cfg, items),
 		}, nil
 
 	case req.Command == "list-remote-spaces":
@@ -75,7 +75,7 @@ func handleRequest(req pluginRequest) (pluginResponse, error) {
 			return pluginResponse{}, err
 		}
 		return pluginResponse{
-			Data: map[string]any{"remoteSpaces": items, "exactRemoteFolderNames": true},
+			Data: discoveryData(backend, cfg, items),
 		}, nil
 
 	case req.Command == "sync-now":
