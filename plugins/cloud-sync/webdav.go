@@ -153,67 +153,58 @@ func isDAVRedirect(status int) bool {
 	return false
 }
 
-// Some WebDAV servers (123 云盘 etc.) answer GET with a 302 to a time-limited
-// signed CDN URL and only serve the bytes there. The host is asked not to
-// follow redirects, so the chain is followed here: the client can drop the
-// Authorization header before it reaches a foreign CDN host.
+// Some DAV servers return a short-lived signed download URL for GET only.
+// Always inspect redirects ourselves, including the first response in a batch.
 func (c *webdavClient) doGet(target string, headers map[string]string) (httpResponse, error) {
-	cur := target
-	for hop := 0; ; hop++ {
-		var req httpBatchRequest
-		if hop == 0 {
-			req = c.request(http.MethodGet, cur, headers, nil)
-		} else {
-			req = c.request(http.MethodGet, cur, nil, nil)
-			if !sameDAVHost(target, cur) {
-				delete(req.Headers, "Authorization")
-			}
-		}
-		resp, err := c.doRequest(req)
-		if err != nil {
-			return resp, err
-		}
-		if !isDAVRedirect(resp.Status) {
-			return resp, nil
+	req := c.request(http.MethodGet, target, headers, nil)
+	resp, err := c.doRequest(req)
+	if err != nil {
+		return httpResponse{}, err
+	}
+	return c.followGetRedirects(req, resp)
+}
+
+func (c *webdavClient) followGetRedirects(req httpBatchRequest, resp httpResponse) (httpResponse, error) {
+	if !isDAVRedirect(resp.Status) {
+		return resp, nil
+	}
+	cur, err := url.Parse(req.URL)
+	if err != nil {
+		return httpResponse{}, errors.New("无效的 WebDAV 下载地址")
+	}
+	for hop := 0; isDAVRedirect(resp.Status); hop++ {
+		if hop >= davMaxRedirects {
+			return httpResponse{}, errors.New("WebDAV 下载重定向次数过多")
 		}
 		location := strings.TrimSpace(headerIgnoreCase(resp.Headers, "Location"))
-		if location == "" || hop >= davMaxRedirects {
-			return resp, nil
+		next, err := cur.Parse(location)
+		if location == "" || err != nil || next.Hostname() == "" || next.User != nil || next.Opaque != "" {
+			return httpResponse{}, errors.New("无效的 WebDAV 下载重定向地址")
 		}
-		next, ok := resolveDAVLocation(cur, location)
-		if !ok {
-			return resp, nil
+		if next.Scheme != cur.Scheme || !strings.EqualFold(next.Host, cur.Host) {
+			if next.Scheme != "https" {
+				return httpResponse{}, errors.New("WebDAV 拒绝不安全的跨源下载重定向")
+			}
+			// Never reattach credentials or DAV preconditions, even if a later
+			// hop returns to the original server.
+			req.Headers = map[string]string{"Accept-Encoding": "identity"}
 		}
 		cur = next
+		req.URL = cur.String()
+		resp, err = c.doRequest(req)
+		if err != nil {
+			// The host's transport error can include the signed URL.
+			return httpResponse{}, errors.New("WebDAV 重定向下载失败，请检查网络或直链有效期")
+		}
 	}
-}
-
-func resolveDAVLocation(cur, location string) (string, bool) {
-	base, err := url.Parse(cur)
-	if err != nil {
-		return "", false
+	if resp.Status != http.StatusOK {
+		// A missing or expired CDN link does not mean the DAV index is absent.
+		return httpResponse{}, fmt.Errorf("WebDAV 重定向下载失败 (HTTP %d)", resp.Status)
 	}
-	ref, err := url.Parse(location)
-	if err != nil {
-		return "", false
-	}
-	next := base.ResolveReference(ref)
-	if (next.Scheme != "http" && next.Scheme != "https") || next.Host == "" {
-		return "", false
-	}
-	return next.String(), true
-}
-
-func sameDAVHost(a, b string) bool {
-	ua, err := url.Parse(a)
-	if err != nil {
-		return false
-	}
-	ub, err := url.Parse(b)
-	if err != nil {
-		return false
-	}
-	return strings.EqualFold(ua.Host, ub.Host)
+	// Use validators from the DAV listing or PROPFIND for the original file.
+	// The download target can have an unrelated ETag and timestamp.
+	resp.Headers = map[string]string{"Content-Encoding": headerIgnoreCase(resp.Headers, "Content-Encoding")}
+	return resp, nil
 }
 
 func (c *webdavClient) urlFor(parts ...string) string {
@@ -636,12 +627,10 @@ func (c *webdavClient) GetBatch(prefix string, rels []string) ([]RemoteGetResult
 				}
 				resp = retryResp
 			}
-			if isDAVRedirect(resp.Status) {
-				resp, err = c.doGet(reqs[i].URL, nil)
-				if err != nil {
-					out[idx] = RemoteGetResult{Err: err}
-					continue
-				}
+			resp, err := c.followGetRedirects(reqs[i], resp)
+			if err != nil {
+				out[idx] = RemoteGetResult{Err: err}
+				continue
 			}
 			data, meta, perr := parseDAVGetResponse(chunk[i], resp)
 			out[idx] = RemoteGetResult{Data: data, Meta: meta, Err: perr}

@@ -243,7 +243,7 @@ func TestDAVGetFollows302RedirectToSignedCDN(t *testing.T) {
 	}
 
 	data, meta, err := c.Get("", remoteSpacesIndexPath)
-	if err != nil || string(data) != `{"version":1}` || meta.ETag != "cdn-etag" {
+	if err != nil || string(data) != `{"version":1}` || meta.ETag != "" || meta.RawETag != "" {
 		t.Fatalf("Get through 302: data=%q meta=%+v err=%v", data, meta, err)
 	}
 	if davAuth == "" {
@@ -291,11 +291,16 @@ func TestDAVGetBatchFollowsRedirect(t *testing.T) {
 	env := newMockHostEnv()
 	env.attach(t)
 
+	var redirects int
 	env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
 		switch {
 		case strings.HasPrefix(req.URL, "https://cdn.jianguoyun.com/"):
+			if req.Headers["Authorization"] != "" || !req.NoRedirect {
+				t.Error("unsafe batch redirect")
+			}
 			return hostReply{OK: true, Status: http.StatusOK}, []byte("cdn-body"), nil
 		case strings.HasSuffix(req.URL, "/b.md"):
+			redirects++
 			return hostReply{OK: true, Status: http.StatusFound, Headers: map[string]string{"Location": "https://cdn.jianguoyun.com/b.md?sig=1"}}, nil, nil
 		default:
 			return hostReply{OK: true, Status: http.StatusOK}, []byte("plain-body"), nil
@@ -311,6 +316,122 @@ func TestDAVGetBatchFollowsRedirect(t *testing.T) {
 	}
 	if res[1].Err != nil || string(res[1].Data) != "cdn-body" {
 		t.Fatalf("GetBatch[1] through redirect: data=%q err=%v", res[1].Data, res[1].Err)
+	}
+	if redirects != 1 {
+		t.Fatalf("original batch GET issued %d times, want 1", redirects)
+	}
+}
+
+func TestDAVGetRejectsUnsafeRedirects(t *testing.T) {
+	const origin = "https://dav.example"
+	for _, location := range []string{"http://dav.example/x", "http://other.example/x", "https://user:pass@dav.example/x", "file:///x", "https://:443/x", "://", ""} {
+		t.Run(location, func(t *testing.T) {
+			c := testDAV(t, origin, "")
+			c.allowInsecure = true
+			env := newMockHostEnv()
+			env.attach(t)
+			calls := 0
+			env.httpFn = func(req hostRequest, _ []byte) (hostReply, []byte, error) {
+				calls++
+				return hostReply{OK: true, Status: 302, Headers: map[string]string{"Location": location}}, nil, nil
+			}
+			if _, _, err := c.Get("", "note.md"); err == nil || calls != 1 {
+				t.Fatalf("unexpected redirect: calls=%d err=%v", calls, err)
+			}
+		})
+	}
+}
+
+func TestDAVRedirectLoopAndCredentialScope(t *testing.T) {
+	c := testDAV(t, "https://dav.example", "")
+	env := newMockHostEnv()
+	env.attach(t)
+	calls := 0
+	env.httpFn = func(req hostRequest, _ []byte) (hostReply, []byte, error) {
+		calls++
+		first := calls == 1
+		if !req.NoRedirect || (req.Headers["Authorization"] != "") != first || (req.Headers["If-Match"] != "") != first {
+			t.Errorf("wrong request policy at hop %d", calls)
+		}
+		location := "https://dav.example/note.md"
+		if calls%2 == 1 {
+			location = "//dav.example:8443/other"
+		}
+		return hostReply{OK: true, Status: 308, Headers: map[string]string{"Location": location}}, nil, nil
+	}
+	_, err := c.doGet(c.urlFor("note.md"), map[string]string{"If-Match": `"abc"`})
+	if err == nil || calls != davMaxRedirects+1 {
+		t.Fatalf("loop: calls=%d err=%v", calls, err)
+	}
+}
+
+func TestDAVSignedURLFailureDoesNotResetIndex(t *testing.T) {
+	c := testDAV(t, "https://dav.example", "")
+	env := newMockHostEnv()
+	env.attach(t)
+	const signed = "https://cdn.example/download?sig=private"
+	for _, status := range []int{0, 403, 404, 409} {
+		env.httpFn = func(req hostRequest, _ []byte) (hostReply, []byte, error) {
+			if req.URL != signed {
+				return hostReply{OK: true, Status: 303, Headers: map[string]string{"Location": signed}}, nil, nil
+			}
+			if status == 0 {
+				return hostReply{}, nil, errors.New("GET " + signed + " failed")
+			}
+			return hostReply{OK: true, Status: status}, []byte("expired " + signed), nil
+		}
+		_, _, err := loadRemoteSpacesIndex(c)
+		if err == nil || errors.Is(err, errRemoteNotFound) || strings.Contains(err.Error(), "private") {
+			t.Fatalf("status=%d, want a download error without the signed link, got %v", status, err)
+		}
+	}
+}
+
+func TestDAVRedirectedIndexUsesDAVValidator(t *testing.T) {
+	const original = `{"version":1,"spaces":{}}`
+	const cdn = "https://cdn.example/index"
+	for _, changed := range []bool{false, true} {
+		c := testDAV(t, "https://dav.example", "")
+		c.knownDirs[".arcmd-sync"] = true
+		env := newMockHostEnv()
+		env.attach(t)
+		var recheck, wrote bool
+		env.httpFn = func(req hostRequest, _ []byte) (hostReply, []byte, error) {
+			if req.URL == cdn {
+				if req.Method != "GET" || req.Headers["Authorization"] != "" || req.Headers["If-Match"] != "" {
+					t.Error("sent WebDAV credentials, condition or write to CDN")
+				}
+				body := original
+				if recheck && changed {
+					body = "changed"
+				}
+				return hostReply{OK: true, Status: 200, Headers: map[string]string{"ETag": `"cdn"`}}, []byte(body), nil
+			}
+			switch req.Method {
+			case "GET":
+				recheck = req.Headers["If-Match"] == `"dav"`
+				return hostReply{OK: true, Status: 302, Headers: map[string]string{"Location": cdn}}, nil, nil
+			case "PROPFIND":
+				xml := davOpen + davEntry("/.arcmd-sync/spaces.json", `<D:getetag>"dav"</D:getetag>`) + davClose
+				return hostReply{OK: true, Status: 207}, []byte(xml), nil
+			case "PUT":
+				if !recheck || req.Headers["If-Match"] != `"dav"` {
+					t.Error("missing DAV precondition")
+				}
+				wrote = true
+				return hostReply{OK: true, Status: 204}, nil, nil
+			default:
+				return hostReply{}, nil, errors.New("unexpected " + req.Method)
+			}
+		}
+		_, rev, err := loadRemoteSpacesIndex(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = c.PutSpacesIndex([]byte("new"), rev)
+		if !recheck || wrote == changed || (err == nil) == changed || errors.Is(err, errIndexChanged) != changed {
+			t.Fatalf("changed=%v recheck=%v wrote=%v err=%v", changed, recheck, wrote, err)
+		}
 	}
 }
 
