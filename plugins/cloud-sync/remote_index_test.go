@@ -124,67 +124,102 @@ func TestRemoteSpaceIndexWritePreconditions(t *testing.T) {
 	t.Cleanup(func() { setNativeHostBridge(nil) })
 }
 
-func TestBackblazeFirstIndexCreationAvoidsUnsupportedConditionalHeader(t *testing.T) {
-	newMockHostEnv().attach(t)
-	c, err := newS3Client("https://s3.us-west-004.backblazeb2.com", "us-west-004", "bucket", "user", "key", "ArcMD", false, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var puts int
-	setNativeHostBridge(func(frame []byte) ([]byte, error) {
-		var req hostRequest
-		if _, err := decodeTestFrame(frame, &req); err != nil {
-			return nil, err
-		}
-		switch req.Method {
-		case "GET":
-			return encodeTestFrame(hostReply{OK: true, Status: http.StatusNotFound}, []byte("missing"))
-		case "PUT":
-			if req.Headers["If-None-Match"] == "*" {
-				return encodeTestFrame(hostReply{OK: true, Status: http.StatusNotImplemented}, []byte("conditional header unsupported"))
+func TestBackblazeConditionalIndexFallback(t *testing.T) {
+	const b2 = "s3.us-west-004.backblazeb2.com"
+	previous := &indexRevision{etag: "abc", contentHash: sha256HexBytes([]byte("old"))}
+	for _, tc := range []struct {
+		name, host             string
+		rev                    *indexRevision
+		putStatus, readStatus  int
+		current                string
+		wantWrite, wantChanged bool
+	}{
+		{"create", b2, nil, 501, 404, "", true, false},
+		{"update", b2, previous, 501, 200, "old", true, false},
+		{"concurrent creation", b2, nil, 501, 200, "other", false, true},
+		{"concurrent deletion", b2, previous, 501, 404, "", false, true},
+		{"concurrent update", b2, previous, 501, 200, "other", false, true},
+		{"missing hash", b2, &indexRevision{etag: "abc"}, 501, 200, "old", false, true},
+		{"unreadable index", b2, previous, 501, 403, "", false, false},
+		{"precondition failed", b2, previous, 412, 0, "", false, true},
+		{"access denied", b2, previous, 403, 0, "", false, false},
+		{"other S3 gateway", "notbackblazeb2.com", nil, 501, 0, "", false, false},
+		{"unrelated domain", b2 + ".example", previous, 501, 0, "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := newS3Client("https://"+tc.host, "us-west-004", "bucket", "user", "key", "ArcMD", false, false)
+			if err != nil {
+				t.Fatal(err)
 			}
-			puts++
-			return encodeTestFrame(hostReply{OK: true, Status: http.StatusOK}, nil)
-		default:
-			return nil, fmt.Errorf("unexpected %s request", req.Method)
-		}
-	})
-	t.Cleanup(func() { setNativeHostBridge(nil) })
-
-	if err := c.PutSpacesIndex([]byte("{}"), nil); err != nil {
-		t.Fatal(err)
-	}
-	if puts != 1 {
-		t.Fatalf("PUT count = %d, want 1", puts)
+			env := newMockHostEnv()
+			env.attach(t)
+			var conditional, read, wrote bool
+			env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
+				switch req.Method {
+				case http.MethodPut:
+					if string(body) != "new" || req.Headers["Content-Type"] != mimeForPath(remoteSpacesIndexPath) {
+						t.Fatal("incorrect index upload")
+					}
+					match, none := req.Headers["If-Match"], req.Headers["If-None-Match"]
+					if !conditional {
+						if tc.rev == nil && none != "*" || tc.rev != nil && match != `"abc"` {
+							t.Fatalf("missing precondition: match=%q none=%q", match, none)
+						}
+						conditional = true
+						return hostReply{OK: true, Status: tc.putStatus}, nil, nil
+					}
+					if !read || wrote || !tc.wantWrite || match != "" || none != "" {
+						t.Fatal("unexpected index overwrite")
+					}
+					wrote = true
+					return hostReply{OK: true, Status: http.StatusOK}, nil, nil
+				case http.MethodGet:
+					if !conditional || read || tc.readStatus == 0 {
+						t.Fatal("unexpected recheck")
+					}
+					read = true
+					return hostReply{OK: true, Status: tc.readStatus}, []byte(tc.current), nil
+				default:
+					t.Fatalf("unexpected request %s", req.Method)
+					return hostReply{}, nil, nil
+				}
+			}
+			err = c.PutSpacesIndex([]byte("new"), tc.rev)
+			if !conditional || read != (tc.readStatus != 0) || wrote != tc.wantWrite || (err == nil) != tc.wantWrite || errors.Is(err, errIndexChanged) != tc.wantChanged {
+				t.Fatalf("conditional=%v read=%v wrote=%v err=%v", conditional, read, wrote, err)
+			}
+		})
 	}
 }
 
-func TestBackblazeExistingIndexKeepsConditionalWrite(t *testing.T) {
-	newMockHostEnv().attach(t)
+func TestBackblazeIndexFallbackAfterHead(t *testing.T) {
 	c, err := newS3Client("https://s3.us-west-004.backblazeb2.com", "us-west-004", "bucket", "user", "key", "ArcMD", false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	setNativeHostBridge(func(frame []byte) ([]byte, error) {
-		var req hostRequest
-		if _, err := decodeTestFrame(frame, &req); err != nil {
-			return nil, err
+	env := newMockHostEnv()
+	env.attach(t)
+	steps := []struct {
+		method, match string
+		status        int
+	}{
+		{"HEAD", "", 200},
+		{"GET", `"strong"`, 200},
+		{"PUT", `"strong"`, 501},
+		{"GET", "", 200},
+		{"PUT", "", 200},
+	}
+	env.httpFn = func(req hostRequest, _ []byte) (hostReply, []byte, error) {
+		if len(steps) == 0 || req.Method != steps[0].method || req.Headers["If-Match"] != steps[0].match {
+			t.Fatalf("unexpected %s If-Match=%q", req.Method, req.Headers["If-Match"])
 		}
-		if req.Method == "PUT" && req.Headers["If-Match"] == `"abc"` {
-			return encodeTestFrame(hostReply{OK: true, Status: http.StatusNotImplemented}, []byte("conditional header unsupported"))
-		}
-		if req.Method == "GET" {
-			return encodeTestFrame(hostReply{OK: true, Status: http.StatusOK, Headers: map[string]string{"ETag": `"abc"`}}, []byte("{}"))
-		}
-		if req.Method != "PUT" || req.Headers["If-Match"] != "" {
-			return nil, fmt.Errorf("Backblaze fallback sent conditional header: %q", req.Headers["If-Match"])
-		}
-		return encodeTestFrame(hostReply{OK: true, Status: http.StatusOK}, nil)
-	})
-	t.Cleanup(func() { setNativeHostBridge(nil) })
-
-	if err := c.PutSpacesIndex([]byte("{}"), &indexRevision{etag: "abc", contentHash: sha256HexBytes([]byte("{}"))}); err != nil {
-		t.Fatal(err)
+		status := steps[0].status
+		steps = steps[1:]
+		return hostReply{OK: true, Status: status, Headers: map[string]string{"ETag": `"strong"`}}, []byte("old"), nil
+	}
+	rev := &indexRevision{etag: `W/"weak"`, contentHash: sha256HexBytes([]byte("old"))}
+	if err := c.PutSpacesIndex([]byte("new"), rev); err != nil || len(steps) != 0 {
+		t.Fatalf("remaining steps=%v, err=%v", steps, err)
 	}
 }
 
