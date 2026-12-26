@@ -33,6 +33,7 @@ type mockHostEnv struct {
 	files   map[string]map[string]*mockHostFile // spaceID -> rel -> file
 	reads   map[string]int
 	trashed []string
+	folds   bool // the disk takes names that differ only in case for the same file
 	httpFn  func(req hostRequest, body []byte) (hostReply, []byte, error)
 }
 
@@ -44,6 +45,22 @@ func newMockHostEnv() *mockHostEnv {
 		files:   map[string]map[string]*mockHostFile{},
 		reads:   map[string]int{},
 	}
+}
+
+// at is the name that the file rel has in space.
+func (e *mockHostEnv) at(space, rel string) string {
+	return heldAs(e.folds, e.files[space], rel)
+}
+
+func heldAs[T any](folds bool, files map[string]T, rel string) string {
+	if _, ok := files[rel]; !ok && folds {
+		for held := range files {
+			if strings.EqualFold(held, rel) {
+				return held
+			}
+		}
+	}
+	return rel
 }
 
 func (e *mockHostEnv) setFile(spaceID, rel string, data []byte, modNano int64, dirty bool) {
@@ -144,7 +161,7 @@ func (e *mockHostEnv) dispatch(req hostRequest, body []byte) (hostReply, []byte)
 		return hostReply{OK: true, Files: out}, nil
 	case "space.read_file":
 		e.reads[req.SpaceID+":"+req.Path]++
-		f := e.files[req.SpaceID][req.Path]
+		f := e.files[req.SpaceID][e.at(req.SpaceID, req.Path)]
 		if f == nil {
 			return hostReply{OK: false, Code: "not_found", Error: "not found"}, nil
 		}
@@ -162,7 +179,7 @@ func (e *mockHostEnv) dispatch(req hostRequest, body []byte) (hostReply, []byte)
 		if e.files[req.SpaceID] == nil {
 			e.files[req.SpaceID] = map[string]*mockHostFile{}
 		}
-		cur := e.files[req.SpaceID][req.Path]
+		cur := e.files[req.SpaceID][e.at(req.SpaceID, req.Path)]
 		if cur != nil {
 			if cur.dirty {
 				return hostReply{OK: false, Code: "dirty", Error: "dirty"}, nil
@@ -177,7 +194,7 @@ func (e *mockHostEnv) dispatch(req hostRequest, body []byte) (hostReply, []byte)
 		if mt == 0 {
 			mt = time.Now().UnixNano()
 		}
-		e.files[req.SpaceID][req.Path] = &mockHostFile{
+		e.files[req.SpaceID][e.at(req.SpaceID, req.Path)] = &mockHostFile{
 			data:    append([]byte(nil), body...),
 			modNano: mt,
 		}
@@ -219,7 +236,7 @@ func (e *mockHostEnv) dispatch(req hostRequest, body []byte) (hostReply, []byte)
 			},
 		}, nil
 	case "space.delete_file":
-		f := e.files[req.SpaceID][req.Path]
+		f := e.files[req.SpaceID][e.at(req.SpaceID, req.Path)]
 		if f == nil {
 			return hostReply{OK: false, Code: "not_found", Error: "not found"}, nil
 		}
@@ -229,7 +246,7 @@ func (e *mockHostEnv) dispatch(req hostRequest, body []byte) (hostReply, []byte)
 		if req.ExpectedSHA256 != "" && sha256HexBytes(f.data) != req.ExpectedSHA256 {
 			return hostReply{OK: false, Code: "conflict", Error: "changed"}, nil
 		}
-		delete(e.files[req.SpaceID], req.Path)
+		delete(e.files[req.SpaceID], e.at(req.SpaceID, req.Path))
 		e.trashed = append(e.trashed, req.SpaceID+":"+req.Path)
 		return hostReply{OK: true, Deleted: true}, nil
 	case "http.request":
@@ -291,6 +308,7 @@ type memBackend struct {
 	failPutRel  string
 	failPutErr  error
 	putAttempts map[string]int
+	folds       bool // names that differ only in case are the same file there
 }
 
 func newMemBackend(targetBase string) *memBackend {
@@ -359,7 +377,7 @@ func (b *memBackend) List(prefix string) ([]RemoteObject, error) {
 func (b *memBackend) Get(prefix, rel string) ([]byte, RemoteObject, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	k := joinSlash(prefix, rel)
+	k := heldAs(b.folds, b.objects, joinSlash(prefix, rel))
 	obj, ok := b.objects[k]
 	if !ok {
 		return nil, RemoteObject{}, fmt.Errorf("%w: %s", errRemoteNotFound, k)
@@ -396,7 +414,7 @@ func (b *memBackend) putLocked(prefix, rel string, data []byte) (RemoteObject, e
 	sum := md5.Sum(data)
 	etag := hex.EncodeToString(sum[:])
 	mod := time.Now().Unix()
-	k := joinSlash(prefix, rel)
+	k := heldAs(b.folds, b.objects, joinSlash(prefix, rel))
 	b.objects[k] = memRemoteObj{
 		data:    append([]byte(nil), data...),
 		etag:    etag,
@@ -413,7 +431,7 @@ func (b *memBackend) putLocked(prefix, rel string, data []byte) (RemoteObject, e
 func (b *memBackend) Delete(prefix, rel string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	delete(b.objects, joinSlash(prefix, rel))
+	delete(b.objects, heldAs(b.folds, b.objects, joinSlash(prefix, rel)))
 	return nil
 }
 
