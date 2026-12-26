@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -247,4 +248,82 @@ type silentBackend struct{ *memBackend }
 
 func (b *silentBackend) Get(prefix, rel string) ([]byte, RemoteObject, error) {
 	return nil, RemoteObject{}, errors.New("HTTP 503")
+}
+
+// strictDAV answers 409 for a file in a folder that is not there, as some
+// WebDAV servers do.
+type strictDAV struct{ *memBackend }
+
+func (b strictDAV) Get(prefix, rel string) ([]byte, RemoteObject, error) {
+	folder := joinSlash(prefix, rel[:strings.LastIndex(rel, "/")+1])
+	for key := range b.objects {
+		if strings.HasPrefix(key, folder) {
+			return b.memBackend.Get(prefix, rel)
+		}
+	}
+	return nil, RemoteObject{}, davStatusError("GET", httpResponse{Status: http.StatusConflict})
+}
+
+func TestCaseOnlyRenameOfAFolderOnAStrictServer(t *testing.T) {
+	cloud := strictDAV{newMemBackend("dav")}
+	d := newCaseDevice(t, cloud, true)
+	d.write("Work/plan.md", "one")
+	d.sync()
+	d.rename("Work/plan.md", "work/plan.md")
+	d.write("other.md", "new")
+	for range 3 {
+		d.sync()
+		d.want("other.md: new", "work/plan.md: one")
+		cloud.want(t, "other.md: new", "work/plan.md: one")
+	}
+}
+
+// beforeDelete does something else first when the cloud is told to delete a
+// file, once. When that is an error, the file stays.
+type beforeDelete struct {
+	*memBackend
+	then func() error
+}
+
+func (b *beforeDelete) Delete(prefix, rel string) error {
+	if then := b.then; then != nil {
+		b.then = nil
+		if err := then(); err != nil {
+			return err
+		}
+	}
+	return b.memBackend.Delete(prefix, rel)
+}
+
+// A picture is there under both names until the old one is deleted. A device
+// that takes them for one file must not delete it.
+func TestCaseOnlyRenameOfAPictureInTwoSteps(t *testing.T) {
+	for _, name := range []string{"the first device is cut off", "the second device syncs in between"} {
+		t.Run(name, func(t *testing.T) {
+			cloud := &beforeDelete{memBackend: newMemBackend("s3")}
+			first, second := newCaseDevice(t, cloud, true), newCaseDevice(t, cloud, true)
+			first.write("assets/logo.png", "picture")
+			first.sync()
+			second.sync()
+			first.rename("assets/logo.png", "assets/Logo.png")
+			cloud.then = func() error { return errors.New("HTTP 503") }
+			if name == "the second device syncs in between" {
+				cloud.then = func() error {
+					second.sync()
+					setNativeHostBridge(first.handleFrame)
+					return nil
+				}
+			}
+			_, _ = first.try()
+			for range 3 {
+				second.sync()
+				first.sync()
+			}
+			first.want("assets/Logo.png: picture")
+			if got := second.has(); len(got) != 1 || !strings.EqualFold(got[0], "assets/Logo.png: picture") || len(second.trashed) > 0 {
+				t.Errorf("the second device has %q, in the trash %q", got, second.trashed)
+			}
+			cloud.want(t, "assets/Logo.png: picture")
+		})
+	}
 }

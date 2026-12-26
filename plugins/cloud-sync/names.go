@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"net/http"
 	"strings"
 )
 
@@ -44,6 +45,9 @@ func followCase(backend RemoteBackend, sp spaceInfo, prefix string, local map[st
 			// Deleted here, where it may have had another name than there.
 		case len(f.local) != 1 || len(f.remote) != 1:
 			delete(files, key)
+			if len(f.local) == 1 {
+				leaveHalfRenamed(backend, sp, prefix, f, remote, base)
+			}
 		case f.local[0] != f.remote[0] && (probe == nil || remote[f.remote[0]].Size < remote[probe.remote[0]].Size):
 			probe = f
 		}
@@ -58,7 +62,10 @@ func followCase(backend RemoteBackend, sp spaceInfo, prefix string, local map[st
 	there := func() (bool, error) {
 		if !asked {
 			_, _, err := backend.Get(prefix, probe.local[0])
-			if err != nil && !errors.Is(err, errRemoteNotFound) {
+			// Some servers answer so when the folder is not there.
+			var de *davError
+			gone := errors.Is(err, errRemoteNotFound) || errors.As(err, &de) && de.status == http.StatusConflict
+			if err != nil && !gone {
 				return false, err
 			}
 			asked, oneThere = true, err == nil
@@ -114,6 +121,28 @@ func followCase(backend RemoteBackend, sp spaceInfo, prefix string, local map[st
 		return backend, nil
 	}
 	return namedBackend{backend, names}, nil
+}
+
+// leaveHalfRenamed leaves alone what another device has uploaded under a new
+// name when it has not deleted the old one yet, or was interrupted. This device
+// takes both for the same file, and follows once the old name is gone.
+func leaveHalfRenamed(backend RemoteBackend, sp spaceInfo, prefix string, f *sameFiles, remote map[string]RemoteObject, base map[string]baselineEntry) {
+	here := f.local[0]
+	was, known := base[here]
+	if _, there := remote[here]; !known || !there {
+		return
+	}
+	for _, rel := range f.remote {
+		if _, known := base[rel]; known || rel == here || remote[rel].Size != was.RemoteSize {
+			continue
+		}
+		if _, _, err := sdkReadFile(sp.ID, rel); err != nil {
+			continue // two files here, too
+		}
+		if data, _, err := backend.Get(prefix, rel); err == nil && sha256HexBytes(data) == was.LocalSHA256 {
+			delete(remote, rel)
+		}
+	}
 }
 
 // namedBackend is a backend with files that go by another name there.
