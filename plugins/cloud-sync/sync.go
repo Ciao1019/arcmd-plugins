@@ -824,6 +824,11 @@ func syncSpaceFiles(backend RemoteBackend, sp spaceInfo, prefix string, explicit
 		remoteMap[r.Path] = r
 	}
 
+	stateBuf := newSyncStateBuffer(base)
+	if backend, err = followCase(backend, sp, prefix, localMap, remoteMap, stateBuf); err != nil {
+		return stats, err
+	}
+
 	// A renamed remote folder can leave hidden files or unrelated objects
 	// behind. Check for previously synced paths before applying deletions.
 	if !explicit && (legacyDAV || prefix != sanitizeSpaceFolder(sp.Name)) && missingRetainedFiles(base.Files, localMap, remoteMap) {
@@ -846,7 +851,6 @@ func syncSpaceFiles(backend RemoteBackend, sp spaceInfo, prefix string, explicit
 	}
 	sort.Strings(paths)
 
-	stateBuf := newSyncStateBuffer(base)
 	type preparedPut struct {
 		data []byte
 		meta spaceFileMeta

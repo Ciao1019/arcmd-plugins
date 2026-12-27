@@ -557,11 +557,20 @@ func (c *webdavClient) Get(prefix, rel string) ([]byte, RemoteObject, error) {
 	return parseDAVGetResponse(rel, resp)
 }
 
+// davError is an answer of the server other than the expected one.
+type davError struct {
+	status int
+	text   string
+}
+
+func (e *davError) Error() string { return e.text }
+
 func davStatusError(prefix string, resp httpResponse) error {
+	text := fmt.Sprintf("%s (HTTP %d)", prefix, resp.Status)
 	if summary := summarizeErrorBody(resp.Body); summary != "" {
-		return fmt.Errorf("%s (HTTP %d): %s", prefix, resp.Status, summary)
+		text += ": " + summary
 	}
-	return fmt.Errorf("%s (HTTP %d)", prefix, resp.Status)
+	return &davError{resp.Status, text}
 }
 
 func parseDAVGetResponse(rel string, resp httpResponse) ([]byte, RemoteObject, error) {
