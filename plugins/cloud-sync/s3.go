@@ -320,10 +320,12 @@ func parseS3GetResponse(rel string, resp httpResponse) ([]byte, RemoteObject, er
 			modUnix = t.Unix()
 		}
 	}
+	rawETag := strings.TrimSpace(headerIgnoreCase(resp.Headers, "ETag"))
 	return resp.Body, RemoteObject{
 		Path:        rel,
 		Size:        int64(len(resp.Body)),
-		ETag:        cleanETag(headerIgnoreCase(resp.Headers, "ETag")),
+		ETag:        cleanETag(rawETag),
+		RawETag:     rawETag,
 		ModTimeUnix: modUnix,
 	}, nil
 }
@@ -371,8 +373,9 @@ func (c *s3Client) PutSpacesIndex(data []byte, previous *indexRevision) error {
 	if headResp.Status != http.StatusOK {
 		return parseS3Error(headResp.Status, headResp.Body, headResp.Headers)
 	}
-	headETag := cleanETag(headerIgnoreCase(headResp.Headers, "ETag"))
-	headers, err = indexPutHeaders(&indexRevision{etag: headETag})
+	headRawETag := strings.TrimSpace(headerIgnoreCase(headResp.Headers, "ETag"))
+	headETag := cleanETag(headRawETag)
+	headers, err = indexPutHeaders(&indexRevision{etag: headETag, rawETag: headRawETag})
 	if err != nil {
 		return err
 	}
@@ -382,14 +385,38 @@ func (c *s3Client) PutSpacesIndex(data []byte, previous *indexRevision) error {
 	return c.putConditionalIndex(key, data, previous, headers)
 }
 
+func isS3ConditionalUnsupported(host string, resp httpResponse) bool {
+	if resp.Status == http.StatusNotImplemented && isBackblazeB2Host(host) {
+		return true
+	}
+	if resp.Status != http.StatusBadRequest && resp.Status != http.StatusNotImplemented {
+		return false
+	}
+	var e s3ErrorXML
+	if len(resp.Body) > 0 && xml.Unmarshal(resp.Body, &e) == nil {
+		if strings.EqualFold(e.Code, "NotImplemented") || strings.EqualFold(e.Code, "UnsupportedHeader") {
+			return true
+		}
+		if strings.EqualFold(e.Code, "InvalidArgument") {
+			low := strings.ToLower(e.Message)
+			if strings.Contains(low, "if-match") || strings.Contains(low, "if-none-match") || strings.Contains(low, "not implemented") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c *s3Client) putConditionalIndex(key string, data []byte, previous *indexRevision, headers map[string]string) error {
 	resp, err := c.do(http.MethodPut, key, nil, headers, data)
-	if err != nil || resp.Status != http.StatusNotImplemented || !isBackblazeB2Host(c.endpoint.Hostname()) {
+	if err != nil || !isS3ConditionalUnsupported(c.endpoint.Hostname(), resp) {
 		return indexPutResult(resp, err)
 	}
 
-	// B2 can reject conditional PUT with 501. Recheck the merged revision
-	// immediately before the best-effort write. This cannot make it atomic.
+	// Providers such as Aliyun OSS, Tencent COS, older MinIO, and Backblaze B2
+	// can reject conditional PutObject headers (If-Match / If-None-Match) with
+	// HTTP 400/501 NotImplemented. Recheck the merged revision immediately
+	// before a best-effort unconditional write.
 	current, _, err := c.Get("", remoteSpacesIndexPath)
 	switch {
 	case errors.Is(err, errRemoteNotFound):
@@ -407,9 +434,19 @@ func (c *s3Client) putConditionalIndex(key string, data []byte, previous *indexR
 }
 
 func (c *s3Client) verifyIndexContents(key, ifMatch, expectedHash string) error {
-	resp, err := c.do(http.MethodGet, key, nil, map[string]string{"If-Match": ifMatch}, nil)
+	var extra map[string]string
+	if ifMatch != "" {
+		extra = map[string]string{"If-Match": ifMatch}
+	}
+	resp, err := c.do(http.MethodGet, key, nil, extra, nil)
 	if err != nil {
 		return err
+	}
+	if ifMatch != "" && isS3ConditionalUnsupported(c.endpoint.Hostname(), resp) {
+		resp, err = c.do(http.MethodGet, key, nil, nil, nil)
+		if err != nil {
+			return err
+		}
 	}
 	if resp.Status == http.StatusPreconditionFailed || resp.Status == http.StatusNotFound {
 		return errIndexChanged

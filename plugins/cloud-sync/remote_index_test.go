@@ -455,3 +455,123 @@ func TestS3WeakIndexValidatorAndHeadFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestS3PutSpacesIndexNotImplementedFallback(t *testing.T) {
+	const original = `{"version":1,"spaces":{"A":{"name":"A"}}}`
+	const updated = `{"version":1,"spaces":{"A":{"name":"A"},"B":{"name":"B"}}}`
+	const concurrent = `{"version":1,"spaces":{"A":{"name":"A"},"C":{"name":"C"}}}`
+	const notImplXML = `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NotImplemented</Code><Message>A header you provided implies functionality that is not implemented</Message></Error>`
+
+	t.Run("create fallback on HTTP 400 NotImplemented when index still absent", func(t *testing.T) {
+		c := testS3(t)
+		env := newMockHostEnv()
+		env.attach(t)
+		unconditional := false
+		env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
+			switch req.Method {
+			case http.MethodPut:
+				if req.Headers["If-None-Match"] == "*" {
+					return hostReply{OK: true, Status: http.StatusBadRequest}, []byte(notImplXML), nil
+				}
+				unconditional = true
+				return hostReply{OK: true, Status: http.StatusOK}, nil, nil
+			case http.MethodGet:
+				return hostReply{OK: true, Status: http.StatusNotFound}, nil, nil
+			default:
+				return hostReply{}, nil, fmt.Errorf("unexpected %s", req.Method)
+			}
+		}
+		if err := c.PutSpacesIndex([]byte(updated), nil); err != nil {
+			t.Fatalf("PutSpacesIndex failed: %v", err)
+		}
+		if !unconditional {
+			t.Fatal("expected fallback unconditional PUT")
+		}
+	})
+
+	t.Run("create fallback detects concurrent creation via GET", func(t *testing.T) {
+		c := testS3(t)
+		env := newMockHostEnv()
+		env.attach(t)
+		env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
+			switch req.Method {
+			case http.MethodPut:
+				if req.Headers["If-None-Match"] == "*" {
+					return hostReply{OK: true, Status: http.StatusBadRequest}, []byte(notImplXML), nil
+				}
+				return hostReply{}, nil, errors.New("unexpected unconditional overwrite")
+			case http.MethodGet:
+				return hostReply{OK: true, Status: http.StatusOK, Headers: map[string]string{"ETag": `"created"`}}, []byte(concurrent), nil
+			default:
+				return hostReply{}, nil, fmt.Errorf("unexpected %s", req.Method)
+			}
+		}
+		if err := c.PutSpacesIndex([]byte(updated), nil); !errors.Is(err, errIndexChanged) {
+			t.Fatalf("err = %v, want errIndexChanged", err)
+		}
+	})
+
+	t.Run("update fallback on HTTP 400 and 501 NotImplemented when unchanged", func(t *testing.T) {
+		for _, status := range []int{http.StatusBadRequest, http.StatusNotImplemented} {
+			c := testS3(t)
+			env := newMockHostEnv()
+			env.attach(t)
+			unconditional := false
+			env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
+				switch req.Method {
+				case http.MethodGet:
+					return hostReply{OK: true, Status: http.StatusOK, Headers: map[string]string{"ETag": `"v1"`}}, []byte(original), nil
+				case http.MethodPut:
+					if req.Headers["If-Match"] != "" {
+						return hostReply{OK: true, Status: status}, []byte(notImplXML), nil
+					}
+					unconditional = true
+					return hostReply{OK: true, Status: http.StatusOK}, nil, nil
+				default:
+					return hostReply{}, nil, fmt.Errorf("unexpected %s", req.Method)
+				}
+			}
+			_, rev, err := loadRemoteSpacesIndex(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.PutSpacesIndex([]byte(updated), rev); err != nil {
+				t.Fatalf("status %d: PutSpacesIndex failed: %v", status, err)
+			}
+			if !unconditional {
+				t.Fatalf("status %d: expected fallback unconditional PUT", status)
+			}
+		}
+	})
+
+	t.Run("update fallback aborts if remote changed concurrently", func(t *testing.T) {
+		c := testS3(t)
+		env := newMockHostEnv()
+		env.attach(t)
+		gets := 0
+		env.httpFn = func(req hostRequest, body []byte) (hostReply, []byte, error) {
+			switch req.Method {
+			case http.MethodGet:
+				gets++
+				if gets == 1 {
+					return hostReply{OK: true, Status: http.StatusOK, Headers: map[string]string{"ETag": `"v1"`}}, []byte(original), nil
+				}
+				return hostReply{OK: true, Status: http.StatusOK, Headers: map[string]string{"ETag": `"v2"`}}, []byte(concurrent), nil
+			case http.MethodPut:
+				if req.Headers["If-Match"] != "" {
+					return hostReply{OK: true, Status: http.StatusBadRequest}, []byte(notImplXML), nil
+				}
+				return hostReply{}, nil, errors.New("unexpected unconditional overwrite")
+			default:
+				return hostReply{}, nil, fmt.Errorf("unexpected %s", req.Method)
+			}
+		}
+		_, rev, err := loadRemoteSpacesIndex(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.PutSpacesIndex([]byte(updated), rev); !errors.Is(err, errIndexChanged) {
+			t.Fatalf("err = %v, want errIndexChanged", err)
+		}
+	})
+}

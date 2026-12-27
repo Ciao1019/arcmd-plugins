@@ -662,7 +662,7 @@ func (c *webdavClient) PutSpacesIndex(data []byte, previous *indexRevision) erro
 		if resp.Status >= 200 && resp.Status < 300 {
 			return nil
 		}
-		if resp.Status == http.StatusPreconditionFailed || resp.Status == http.StatusConflict {
+		if resp.Status == http.StatusPreconditionFailed || resp.Status == http.StatusConflict || resp.Status == http.StatusNotImplemented {
 			return c.handleConditionalIndexRejection(target, data, previous, headers, resp)
 		}
 		return indexPutResult(resp, nil)
