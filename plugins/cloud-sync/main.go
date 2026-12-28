@@ -134,6 +134,15 @@ func formatSyncSummary(rec syncRecord) string {
 	if rec.Oversized > 0 {
 		parts = append(parts, fmt.Sprintf("跳过超大文件 %d", rec.Oversized))
 	}
+	if rec.Remaining > 0 || rec.PendingSpaces > 0 {
+		if rec.Remaining > 0 {
+			parts = append(parts, fmt.Sprintf("还剩 %d 个文件", rec.Remaining))
+		}
+		if rec.PendingSpaces > 0 {
+			parts = append(parts, fmt.Sprintf("还有 %d 个空间没开始", rec.PendingSpaces))
+		}
+		return "本轮同步未做完：" + strings.Join(parts, "，") + "。请再点一次“立即同步”继续"
+	}
 	if len(parts) == 0 {
 		return "云端同步完成：已是最新"
 	}
