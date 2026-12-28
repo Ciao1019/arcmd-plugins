@@ -574,7 +574,7 @@ func davStatusError(prefix string, resp httpResponse) error {
 }
 
 func parseDAVGetResponse(rel string, resp httpResponse) ([]byte, RemoteObject, error) {
-	if resp.Status == http.StatusNotFound || (rel == remoteSpacesIndexPath && resp.Status == http.StatusConflict) {
+	if resp.Status == http.StatusNotFound || ((rel == remoteSpacesIndexPath || rel == e2eKeyFilePath) && resp.Status == http.StatusConflict) {
 		return nil, RemoteObject{}, fmt.Errorf("%w: WebDAV 下载 %s 失败 (HTTP %d)", errRemoteNotFound, rel, resp.Status)
 	}
 	if resp.Status != http.StatusOK {
