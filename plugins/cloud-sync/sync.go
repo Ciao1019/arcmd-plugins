@@ -91,6 +91,7 @@ type syncStats struct {
 	Skipped       int `json:"skipped"`
 	Oversized     int `json:"oversized"`
 	Unchanged     int `json:"unchanged"`
+	Remaining     int `json:"remaining"` // 时间预算用完时还没处理的文件数
 }
 
 type syncRecord struct {
@@ -107,6 +108,8 @@ type syncRecord struct {
 	Conflicts      int      `json:"conflicts"`
 	Skipped        int      `json:"skipped"`
 	Oversized      int      `json:"oversized,omitempty"`
+	Remaining      int      `json:"remaining,omitempty"`
+	PendingSpaces  int      `json:"pendingSpaces,omitempty"`
 	DurationMS     int64    `json:"durationMs"`
 	Error          string   `json:"error,omitempty"`
 }
@@ -166,6 +169,7 @@ func runSyncSpaces(cfg map[string]any, trigger string, onlySpaceIDs []string) (s
 		rec.Provider = "s3"
 	}
 
+	syncDeadline = start.Add(syncTimeBudget)
 	selectedIDs := strSliceCfg(cfg, "spaces")
 	bindings := spaceBindingsCfg(cfg)
 	if len(selectedIDs) == 0 && len(onlySpaceIDs) == 0 {
@@ -241,6 +245,10 @@ func syncSelectedSpaces(backend RemoteBackend, selectedIDs, onlySpaceIDs []strin
 	var firstErr error
 	var syncedOK []spaceInfo
 	for _, sp := range targets {
+		if outOfTime() && rec.Uploaded+rec.Downloaded+rec.Merged+rec.DeletedLocal+rec.DeletedRemote > 0 {
+			rec.PendingSpaces++
+			continue
+		}
 		rec.Spaces = append(rec.Spaces, sp.Name)
 		var st syncStats
 		err := plan.problems[sp.ID]
@@ -262,6 +270,7 @@ func syncSelectedSpaces(backend RemoteBackend, selectedIDs, onlySpaceIDs []strin
 		rec.Conflicts += st.Conflicts
 		rec.Skipped += st.Skipped
 		rec.Oversized += st.Oversized
+		rec.Remaining += st.Remaining
 		if err != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("%s: %w", sp.Name, err)
@@ -971,7 +980,18 @@ func syncSpaceFiles(backend RemoteBackend, sp spaceInfo, prefix string, explicit
 	}
 
 	opsSinceCheckpoint := 0
+	var pending []string // 时间用完时还没轮到的路径
+	worked := 0
 	for idx, rel := range paths {
+		if needsWork(rel, localMap, remoteMap, base.Files) {
+			// 至少做完一项才收尾，否则列目录太慢时会永远没有进展
+			if worked > 0 && outOfTime() {
+				pending = paths[idx:]
+				stats.Remaining = countNeedingWork(pending, localMap, remoteMap, base.Files)
+				break
+			}
+			worked++
+		}
 		if stateBuf.err != nil {
 			return stats, stateBuf.err
 		}
@@ -1402,8 +1422,11 @@ func syncSpaceFiles(backend RemoteBackend, sp spaceInfo, prefix string, explicit
 	if err := stateBuf.flushAll(); err != nil {
 		return stats, err
 	}
-	if err := saveBaseline(sp.ID, next); err != nil {
-		keepErr(err)
+	if pending != nil {
+		// 没轮到的文件保留旧基线，否则下一轮会把待删除的文件当成新文件传回去
+		keepErr(checkpointBaseline(sp.ID, targetID, next, base, pending))
+	} else {
+		keepErr(saveBaseline(sp.ID, next))
 	}
 	return stats, firstErr
 }
