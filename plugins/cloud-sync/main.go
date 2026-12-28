@@ -44,7 +44,7 @@ func handleRequest(req pluginRequest) (pluginResponse, error) {
 
 	switch {
 	case req.Command == "test-connection":
-		backend, err := backendFromConfig(cfg)
+		backend, err := openBackend(cfg, false)
 		if err != nil {
 			return pluginResponse{
 				Toast:  err.Error(),
@@ -66,7 +66,7 @@ func handleRequest(req pluginRequest) (pluginResponse, error) {
 		}, nil
 
 	case req.Command == "list-remote-spaces":
-		backend, err := backendFromConfig(cfg)
+		backend, err := openBackend(cfg, false)
 		if err != nil {
 			return pluginResponse{}, err
 		}
@@ -161,7 +161,12 @@ func renderStatusMarkdown(cfg map[string]any) string {
 	spaces := strSliceCfg(cfg, "spaces")
 	b.WriteString("# 云端同步记录\n\n")
 	fmt.Fprintf(&b, "- **同步方式**: %s\n", provider)
-	fmt.Fprintf(&b, "- **已选空间数**: %d\n\n", len(spaces))
+	fmt.Fprintf(&b, "- **已选空间数**: %d\n", len(spaces))
+	if boolCfg(cfg, e2eSettingEnabled) {
+		b.WriteString("- **上传前加密**: 已开启\n\n")
+	} else {
+		b.WriteString("- **上传前加密**: 未开启\n\n")
+	}
 
 	hist := loadSyncHistory()
 	if len(hist) == 0 {

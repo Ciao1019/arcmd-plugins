@@ -1,7 +1,7 @@
 {
   "id": "dev.arcmd.cloud-sync",
   "name": "云端同步",
-  "version": "0.2.11",
+  "version": "0.3.0",
   "description": "通过 S3（兼容 R2 / OSS / COS / MinIO）或 WebDAV（坚果云 / Nextcloud / Alist）双向增量同步空间文档与附件。",
   "author": "ArcMD",
   "homepage": "https://github.com/Ciao1019/arcmd-plugins",
@@ -224,6 +224,25 @@
         "default": "ArcMD",
         "placeholder": "ArcMD",
         "when": { "field": "provider", "equals": "webdav" }
+      },
+      {
+        "id": "encrypt",
+        "title": "上传前加密",
+        "description": "文件内容在本机加密后再上传；文件名不加密。远端目录需要是空的，或已由本插件加密过。所有设备都要开启并使用同一口令。",
+        "group": "加密",
+        "type": "bool",
+        "default": false
+      },
+      {
+        "id": "encryptionPassphrase",
+        "title": "加密口令",
+        "description": "口令丢失后远端数据无法恢复。保存在本机凭据目录。",
+        "group": "加密",
+        "type": "secret",
+        "when": {
+          "field": "encrypt",
+          "equals": true
+        }
       },
       {
         "id": "spaces",

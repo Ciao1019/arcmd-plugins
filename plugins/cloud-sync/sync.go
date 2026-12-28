@@ -174,9 +174,12 @@ func runSyncSpaces(cfg map[string]any, trigger string, onlySpaceIDs []string) (s
 		return rec, err
 	}
 
-	backend, err := backendFromConfig(cfg)
+	backend, err := openBackend(cfg, true)
 	if err != nil {
 		rec.Error = err.Error()
+		// 定时和保存后的同步是静默的；不写进记录的话，口令错误等问题会一直没人发现。
+		rec.DurationMS = time.Since(start).Milliseconds()
+		appendSyncHistory(rec)
 		return rec, err
 	}
 
